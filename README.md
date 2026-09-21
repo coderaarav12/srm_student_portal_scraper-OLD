@@ -13,13 +13,16 @@ A high-performance, direct-HTTP scraping engine and Cloudflare Worker API for th
 - [Features](#-features)
 - [Architecture](#-architecture)
 - [Project Structure](#-project-structure)
+- [Session Model](#-session-model)
 - [API Reference](#-api-reference)
   - [1. Fetch CAPTCHA Session](#1-fetch-captcha-session)
   - [2. Login & Scrape](#2-login--scrape)
-  - [3. Fetch Cached Attendance](#3-fetch-cached-attendance)
+  - [3. Fetch Attendance](#3-fetch-attendance)
   - [4. Fetch Semester Grades & CGPA](#4-fetch-semester-grades--cgpa)
   - [5. Fetch Internal Test Marks](#5-fetch-internal-test-marks)
-  - [6. Health Check](#6-health-check)
+  - [6. Logout](#6-logout)
+  - [7. Health Check](#7-health-check)
+- [Response Flags & Error Codes](#-response-flags--error-codes)
 - [Local Development](#-local-development)
 - [Cloudflare Worker Deployment](#-cloudflare-worker-deployment)
   - [Manual Deployment](#manual-deployment)
@@ -37,7 +40,8 @@ A high-performance, direct-HTTP scraping engine and Cloudflare Worker API for th
   - **All-Semester Grades & CGPA**: Course code, title, credits, letter grade (`O`, `A+`, `A`, `B+`, `B`, `C`, `F`), and calculated SGPA per semester.
   - **Internal Assessment Scores**: Component-wise test scores (CT1, CT2, assignments) mapped to course codes.
 - **☁️ Cloudflare Workers & Durable Objects**: Session persistence, distributed caching, and auto-cleanup alarms.
-- **🔄 Session Expiration Awareness**: Structured `401 Unauthorized` responses with `{ sessionExpired: true }` for smooth client-side re-authentication.
+- **🔄 Session Persistence**: Users solve CAPTCHA once, then the backend keeps authenticated SRM cookies server-side and refreshes data with the same session until SRM expires it.
+- **🧭 Session Expiration Awareness**: Structured `401 Unauthorized` responses with `errorCode: "SESSION_EXPIRED"` and `{ sessionExpired: true }` for smooth client-side re-authentication.
 - **💻 Standalone Local Server**: Built-in lightweight HTTP daemon for local development and offline environments.
 
 ---
@@ -54,8 +58,11 @@ flowchart LR
     Client -->|2. NetID + Pass + Captcha| CF
     CF -->|Direct HTTP POST Login| Portal
     Portal -->|Authenticated Session| CF
+    CF -->|Store portal cookies server-side| Store[(Durable Object / Local Memory)]
     CF -->|Parallel Extraction| Portal
-    CF -->|Attendance, Grades, Internal Marks| Client
+    CF -->|Attendance, Grades, Internal Marks + App SessionID| Client
+    Client -->|Later request with sessionId or app cookie| CF
+    CF -->|Reuse stored SRM cookies| Portal
 ```
 
 ---
@@ -86,6 +93,29 @@ srm_student_portal_scraper/
 
 ---
 
+## 🔐 Session Model
+
+The API separates the app session from the SRM portal session.
+
+- **Browser/frontend clients**: store the app cookie `srm_session_id`. The Worker/local server sets it after `/api/captcha` and `/api/login`.
+- **Android/mobile clients**: store the JSON `sessionId` in app cache, SharedPreferences, secure storage, or your own app session store.
+- **Do not store SRM portal cookies in the browser or Android app**. SRM cookies stay server-side in Durable Object storage on Cloudflare, or in local memory for the local daemon.
+- **Credentials are not stored**. The password is used only for the login request.
+- **CAPTCHA is still solved by the user**. After successful login, future `/attendance`, `/marks`, and `/internal-marks` calls reuse the authenticated cookies without asking for CAPTCHA again until SRM expires the session.
+- **When SRM cookies become invalid**, the API returns `401` with `errorCode: "SESSION_EXPIRED"` and `sessionExpired: true`. The frontend or Android app should show the student portal login/CAPTCHA screen again.
+- **NetID format**: send only the SRM NetID prefix, for example `ag0892`. Do not send the email domain (`@srmist.edu.in`) to the Student Portal login endpoint.
+- **Internal marks detail**: when the internal marks page exposes a `funViewComponentWiseMarks(...)` view-details button, the scraper follows it and attaches per-test/per-component scores in `components`.
+
+Client storage recommendation:
+
+| Client | Store this | Do not store |
+|---|---|---|
+| Browser web app | `srm_session_id` HTTP-only cookie, or returned `sessionId` if not using cookies | SRM portal cookies, password |
+| Android app | returned `sessionId` | SRM portal cookies, password |
+| Local scripts | returned `sessionId` | password after login |
+
+---
+
 ## 📡 API Reference
 
 ### 1. Fetch CAPTCHA Session
@@ -105,6 +135,8 @@ Fetches a fresh CAPTCHA image and initializes a challenge session.
 }
 ```
 
+Browser clients also receive `Set-Cookie: srm_session_id=<sessionId>`.
+
 ---
 
 ### 2. Login & Scrape
@@ -113,6 +145,8 @@ Authenticates the user using their NetID, password, and solved CAPTCHA, and imme
 - **Method**: `POST`
 - **Endpoint**: `/login` or `/api/login`
 - **Headers**: `Content-Type: application/json`
+
+`sessionId` is optional if the browser already has the `srm_session_id` cookie. Android clients should send the returned `sessionId` explicitly.
 
 #### Request Body:
 ```json
@@ -165,17 +199,33 @@ Authenticates the user using their NetID, password, and solved CAPTCHA, and imme
       "name": "Design and Analysis of Algorithms",
       "rawMarkText": "45/50",
       "markObtained": 45,
-      "maxMark": 50
+      "maxMark": 50,
+      "subjectId": "12345",
+      "components": [
+        {
+          "title": "CT1",
+          "markObtained": 18,
+          "maxMark": 20
+        },
+        {
+          "title": "Assignment",
+          "markObtained": 9,
+          "maxMark": 10
+        }
+      ]
     }
   ]
 }
 ```
+
+After login, the backend stores the authenticated SRM cookie entries server-side. Later data endpoints reuse that session and do not require another CAPTCHA while SRM still accepts the cookies.
 
 #### Error Response (`400 Bad Request`):
 ```json
 {
   "success": false,
   "error": "Invalid captcha code",
+  "errorCode": "INVALID_CAPTCHA",
   "requiresCaptcha": true,
   "sessionId": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
   "captchaImage": "iVBORw0KGgoAAAANSUhEUgAA...",
@@ -183,10 +233,12 @@ Authenticates the user using their NetID, password, and solved CAPTCHA, and imme
 }
 ```
 
+On login failure, the response includes a fresh CAPTCHA image and keeps the same app session where possible.
+
 ---
 
-### 3. Fetch Cached Attendance
-Returns the current term's attendance details for an active session.
+### 3. Fetch Attendance
+Returns the current term's attendance details for an active session. If authenticated SRM cookies are available, the backend refreshes directly from SRM before responding.
 
 - **Method**: `GET`
 - **Endpoint**: `/attendance?sessionId=<sessionId>`
@@ -204,7 +256,8 @@ Returns the current term's attendance details for an active session.
       "percentage": 93.33
     }
   ],
-  "cached": true
+  "cached": false,
+  "refreshed": true
 }
 ```
 
@@ -227,7 +280,8 @@ Returns full semester-wise SGPA and course letter grades.
     "creditsRequired": 163,
     "semesters": [...]
   },
-  "cached": true
+  "cached": false,
+  "refreshed": true
 }
 ```
 
@@ -241,7 +295,31 @@ Returns published internal test and continuous assessment scores.
 
 ---
 
-### 6. Health Check
+### 6. Logout
+Clears the stored portal session and app session cookie.
+
+- **Method**: `POST`
+- **Endpoint**: `/logout` or `/api/logout`
+- **Headers**: `Content-Type: application/json`
+
+#### Request Body:
+```json
+{
+  "sessionId": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+}
+```
+
+#### Response (`200 OK`):
+```json
+{
+  "success": true,
+  "message": "Logged out successfully"
+}
+```
+
+---
+
+### 7. Health Check
 - **Method**: `GET`
 - **Endpoint**: `/health`
 
@@ -253,6 +331,55 @@ Returns published internal test and continuous assessment scores.
   "version": "2.3.0"
 }
 ```
+
+---
+
+## 🧭 Response Flags & Error Codes
+
+All failed responses include `success: false`, a human-readable `error`, and, where possible, a stable `errorCode`.
+
+| `errorCode` | Meaning | Client action |
+|---|---|---|
+| `CAPTCHA_REQUIRED` | Login was attempted without a CAPTCHA answer | Show the returned CAPTCHA |
+| `INVALID_CAPTCHA` | SRM rejected the CAPTCHA | Show the returned fresh CAPTCHA |
+| `INVALID_CREDENTIALS` | SRM rejected username/password | Ask user to re-enter credentials |
+| `LOGIN_FAILED` | SRM rejected login, but the reason was not classifiable | Show message and returned fresh CAPTCHA |
+| `SESSION_EXPIRED` | Stored SRM cookies are no longer valid | Force re-login |
+| `SESSION_NOT_FOUND` | No matching app session exists | Start from `/captcha` again |
+| `UNKNOWN_ERROR` | Unexpected server/scraper error | Show retry state or report error |
+
+Important response flags:
+
+| Field | Meaning |
+|---|---|
+| `requiresCaptcha` | Client should render the returned CAPTCHA image and ask the user to solve it |
+| `sessionExpired` | Client should stop using the current session and start login again |
+| `cached` | Response came from stored data rather than a fresh SRM refresh |
+| `refreshed` | Backend successfully reused stored SRM cookies and refreshed data |
+| `staleDataAvailable` | Expired-session response includes last known cached data for display only |
+
+Expired session example:
+
+```json
+{
+  "success": false,
+  "error": "Portal session expired. Please log in again.",
+  "errorCode": "SESSION_EXPIRED",
+  "sessionExpired": true,
+  "staleDataAvailable": true,
+  "attendance": []
+}
+```
+
+Recommended client behavior for `SESSION_EXPIRED`:
+
+1. Clear the locally cached `sessionId`.
+2. Hide stale authenticated views or mark them as last-known data only.
+3. Call `/api/captcha` again.
+4. Show the login form with the new CAPTCHA.
+5. Submit `/api/login` with the new `sessionId`.
+
+The response may include stale cached attendance/marks with `staleDataAvailable: true`, but that data is for display only. It should not be treated as a valid logged-in portal session.
 
 ---
 
@@ -310,13 +437,32 @@ STUDENT_PORTAL_BACKEND_URL=https://srm-portal-scraper.your-subdomain.workers.dev
 NEXT_PUBLIC_STUDENT_PORTAL_BACKEND_URL=https://srm-portal-scraper.your-subdomain.workers.dev
 ```
 
+Browser flow:
+
+1. `GET /api/captcha`
+2. Render `captchaDataUrl`.
+3. `POST /api/login` with `netId`, `password`, and solved `captcha`.
+4. Keep using `/api/attendance`, `/api/marks`, and `/api/internal-marks`. With cookies enabled, the browser can rely on `srm_session_id`; otherwise pass `sessionId`.
+5. On `SESSION_EXPIRED`, restart from `/api/captcha`.
+
+Android flow:
+
+1. `GET /api/captcha`, store returned `sessionId`.
+2. Render `captchaDataUrl`.
+3. `POST /api/login` with `netId`, `password`, solved `captcha`, and `sessionId`.
+4. Cache only the returned `sessionId`.
+5. Send `sessionId` on future data calls.
+6. On `SESSION_EXPIRED`, clear the cached `sessionId` and restart from `/api/captcha`.
+
 ---
 
 ## 🔒 Security & Rate Limiting
 
 - **No Stored Plaintext Credentials**: Passwords are used strictly for in-flight session authentication with `sp.srmist.edu.in` and never saved to persistent database disks.
-- **Durable Object Isolation**: Each student session is sandboxed in its own Durable Object instance.
-- **TTL Cache Expiration**: Inactive session records automatically expire and get purged after 5 minutes (300 seconds).
+- **Server-Side Portal Cookies Only**: SRM cookies stay in Durable Object storage or local memory; clients store only the app `sessionId`.
+- **Durable Object Isolation**: Each student session is sandboxed in its own Durable Object instance on Cloudflare.
+- **Explicit Expiration Handling**: If stored SRM cookies expire, the API returns `SESSION_EXPIRED` and clears the app cookie.
+- **Local Daemon Storage**: Local server sessions are memory-only and reset when the process restarts.
 
 ---
 

@@ -9,6 +9,7 @@ import {
   UnifiedSubjectRecord,
   USER_AGENT,
   cleanText,
+  errCode,
   errMsg,
 } from "./scraper.js";
 
@@ -27,6 +28,9 @@ export interface CacheEntry {
   marks?: MarksReport;
   internalMarks?: InternalMarkRow[];
   unifiedSubjects?: UnifiedSubjectRecord[];
+  sessionEntries?: [string, string][];
+  authenticatedAt?: number;
+  lastUsedAt?: number;
   timestamp: number;
   attendanceOutput: string;
   marksOutput?: string;
@@ -36,10 +40,25 @@ export interface CacheEntry {
 function corsHeaders(origin: string | null): Record<string, string> {
   return {
     "access-control-allow-origin": origin || "*",
+    "access-control-allow-credentials": "true",
     "access-control-allow-methods": "GET, POST, OPTIONS",
     "access-control-allow-headers": "content-type, x-session-id",
     "access-control-max-age": "86400",
   };
+}
+
+function sessionCookie(sessionId: string, maxAgeSeconds = CACHE_TTL_SECONDS): string {
+  return `srm_session_id=${encodeURIComponent(sessionId)}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; Secure; SameSite=None`;
+}
+
+function expiredSessionCookie(): string {
+  return "srm_session_id=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None";
+}
+
+function cookieSessionId(request: Request): string | null {
+  const cookie = request.headers.get("cookie") || "";
+  const match = cookie.match(/(?:^|;\s*)srm_session_id=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : null;
 }
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
@@ -213,7 +232,7 @@ export class SrmSession extends DurableObject<Env> {
         sessionId,
         captchaImage: portalSession.captchaImageBase64,
         captchaDataUrl: `data:image/png;base64,${portalSession.captchaImageBase64}`,
-      }, 200, headers);
+      }, 200, { ...headers, "set-cookie": sessionCookie(sessionId) });
     } catch (err) {
       return jsonResponse({ success: false, error: `Failed to fetch captcha: ${errMsg(err)}` }, 500, headers);
     }
@@ -232,7 +251,7 @@ export class SrmSession extends DurableObject<Env> {
     const netId = cleanText(String(body.netId || ""));
     const password = String(body.password || "");
     const manualCaptcha = cleanText(String(body.captcha || ""));
-    const sessionId = body.sessionId ? String(body.sessionId) : crypto.randomUUID();
+    const sessionId = body.sessionId ? String(body.sessionId) : cookieSessionId(request) || crypto.randomUUID();
 
     if (!netId || !password) {
       return jsonResponse({ success: false, error: "netId and password are required" }, 400, headers);
@@ -255,11 +274,12 @@ export class SrmSession extends DurableObject<Env> {
       return jsonResponse({
         success: false,
         error: "Captcha required",
+        errorCode: "CAPTCHA_REQUIRED",
         requiresCaptcha: true,
         sessionId,
         captchaImage: portalSession.captchaImageBase64,
         captchaDataUrl: `data:image/png;base64,${portalSession.captchaImageBase64}`,
-      }, 400, headers);
+      }, 400, { ...headers, "set-cookie": sessionCookie(sessionId) });
     }
 
     try {
@@ -275,6 +295,9 @@ export class SrmSession extends DurableObject<Env> {
         marks: result.marks,
         internalMarks: result.internalMarks,
         unifiedSubjects: result.unifiedSubjects,
+        sessionEntries: result.sessionEntries,
+        authenticatedAt: Date.now(),
+        lastUsedAt: Date.now(),
         timestamp: Date.now(),
         attendanceOutput: result.attendanceOutput,
         marksOutput: result.marksOutput,
@@ -296,7 +319,7 @@ export class SrmSession extends DurableObject<Env> {
         internalMarks: result.internalMarks,
         internalMarksOutput: result.internalMarksOutput,
         unifiedSubjects: result.unifiedSubjects,
-      }, 200, headers);
+      }, 200, { ...headers, "set-cookie": sessionCookie(sessionId) });
     } catch (loginErr) {
       const freshSession = await DirectSrmScraper.fetchCaptchaSession().catch(() => null);
       if (freshSession) {
@@ -306,102 +329,177 @@ export class SrmSession extends DurableObject<Env> {
       return jsonResponse({
         success: false,
         error: errMsg(loginErr),
+        errorCode: errCode(loginErr),
         requiresCaptcha: true,
         sessionId,
         captchaImage: freshSession?.captchaImageBase64,
         captchaDataUrl: freshSession ? `data:image/png;base64,${freshSession.captchaImageBase64}` : undefined,
-      }, 400, headers);
+      }, 400, { ...headers, "set-cookie": sessionCookie(sessionId) });
     }
   }
 
   private async handleAttendance(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const sessionId = url.searchParams.get("sessionId");
+    const sessionId = url.searchParams.get("sessionId") || cookieSessionId(request);
     const headers = corsHeaders(request.headers.get("origin"));
 
     if (!sessionId) {
       return jsonResponse({ success: false, error: "sessionId parameter is required" }, 400, headers);
     }
 
-    const cached = await this.ctx.storage.get<string>(`portaldata:${sessionId}`);
+    const cached = await this.getPortalData(sessionId);
 
-    if (cached) {
-      const entry: CacheEntry = JSON.parse(cached);
+    if (cached?.state === "active") {
+      const entry = cached.entry;
       return jsonResponse({
         success: true,
         attendance: entry.attendance,
         attendanceOutput: entry.attendanceOutput,
-        cached: true,
+        cached: !cached.refreshed,
+        refreshed: cached.refreshed,
       }, 200, headers);
     }
 
-    return jsonResponse({ success: false, error: "No active or cached session found", sessionExpired: true }, 401, headers);
+    if (cached?.state === "expired") {
+      return jsonResponse({
+        success: false,
+        error: "Portal session expired. Please log in again.",
+        errorCode: "SESSION_EXPIRED",
+        sessionExpired: true,
+        staleDataAvailable: true,
+        attendance: cached.entry.attendance,
+        attendanceOutput: cached.entry.attendanceOutput,
+      }, 401, { ...headers, "set-cookie": expiredSessionCookie() });
+    }
+
+    return jsonResponse({ success: false, error: "No active session found. Please log in again.", errorCode: "SESSION_NOT_FOUND", sessionExpired: true }, 401, headers);
   }
 
   private async handleMarks(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const sessionId = url.searchParams.get("sessionId");
+    const sessionId = url.searchParams.get("sessionId") || cookieSessionId(request);
     const headers = corsHeaders(request.headers.get("origin"));
 
     if (!sessionId) {
       return jsonResponse({ success: false, error: "sessionId parameter is required" }, 400, headers);
     }
 
-    const cached = await this.ctx.storage.get<string>(`portaldata:${sessionId}`);
+    const cached = await this.getPortalData(sessionId);
 
-    if (cached) {
-      const entry: CacheEntry = JSON.parse(cached);
+    if (cached?.state === "active") {
+      const entry = cached.entry;
       return jsonResponse({
         success: true,
         marks: entry.marks,
         marksOutput: entry.marksOutput,
-        cached: true,
+        cached: !cached.refreshed,
+        refreshed: cached.refreshed,
       }, 200, headers);
     }
 
-    return jsonResponse({ success: false, error: "No active or cached session found", sessionExpired: true }, 401, headers);
+    if (cached?.state === "expired") {
+      return jsonResponse({
+        success: false,
+        error: "Portal session expired. Please log in again.",
+        errorCode: "SESSION_EXPIRED",
+        sessionExpired: true,
+        staleDataAvailable: true,
+        marks: cached.entry.marks,
+        marksOutput: cached.entry.marksOutput,
+      }, 401, { ...headers, "set-cookie": expiredSessionCookie() });
+    }
+
+    return jsonResponse({ success: false, error: "No active session found. Please log in again.", errorCode: "SESSION_NOT_FOUND", sessionExpired: true }, 401, headers);
   }
 
   private async handleInternalMarks(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const sessionId = url.searchParams.get("sessionId");
+    const sessionId = url.searchParams.get("sessionId") || cookieSessionId(request);
     const headers = corsHeaders(request.headers.get("origin"));
 
     if (!sessionId) {
       return jsonResponse({ success: false, error: "sessionId parameter is required" }, 400, headers);
     }
 
-    const cached = await this.ctx.storage.get<string>(`portaldata:${sessionId}`);
+    const cached = await this.getPortalData(sessionId);
 
-    if (cached) {
-      const entry: CacheEntry = JSON.parse(cached);
+    if (cached?.state === "active") {
+      const entry = cached.entry;
       return jsonResponse({
         success: true,
         internalMarks: entry.internalMarks,
         internalMarksOutput: entry.internalMarksOutput,
         unifiedSubjects: entry.unifiedSubjects,
-        cached: true,
+        cached: !cached.refreshed,
+        refreshed: cached.refreshed,
       }, 200, headers);
     }
 
-    return jsonResponse({ success: false, error: "No active or cached session found", sessionExpired: true }, 401, headers);
+    if (cached?.state === "expired") {
+      return jsonResponse({
+        success: false,
+        error: "Portal session expired. Please log in again.",
+        errorCode: "SESSION_EXPIRED",
+        sessionExpired: true,
+        staleDataAvailable: true,
+        internalMarks: cached.entry.internalMarks,
+        internalMarksOutput: cached.entry.internalMarksOutput,
+        unifiedSubjects: cached.entry.unifiedSubjects,
+      }, 401, { ...headers, "set-cookie": expiredSessionCookie() });
+    }
+
+    return jsonResponse({ success: false, error: "No active session found. Please log in again.", errorCode: "SESSION_NOT_FOUND", sessionExpired: true }, 401, headers);
   }
 
   private async handleLogout(request: Request): Promise<Response> {
     const body = await request.json().catch(() => ({})) as Record<string, unknown>;
-    const sessionId = cleanText(String(body.sessionId || ""));
+    const sessionId = cleanText(String(body.sessionId || cookieSessionId(request) || ""));
     const headers = corsHeaders(request.headers.get("origin"));
 
     if (sessionId) {
       await this.pool.closeSession(sessionId);
       await this.ctx.storage.delete(`portalsession:${sessionId}`);
-      if (this.cache instanceof Map) {
-        this.cache.delete(`portaldata:${sessionId}`);
-      } else {
-        await this.cache.delete(`portaldata:${sessionId}`);
-      }
+      await this.ctx.storage.delete(`portaldata:${sessionId}`);
     }
-    return jsonResponse({ success: true, message: "Logged out successfully" }, 200, headers);
+    return jsonResponse({ success: true, message: "Logged out successfully" }, 200, { ...headers, "set-cookie": expiredSessionCookie() });
+  }
+
+  private async getPortalData(sessionId: string): Promise<{ state: "active" | "expired"; entry: CacheEntry; refreshed: boolean } | null> {
+    const cached = await this.ctx.storage.get<string>(`portaldata:${sessionId}`);
+    if (!cached) return null;
+
+    const entry: CacheEntry = JSON.parse(cached);
+    if (!entry.sessionEntries?.length) {
+      return { state: "expired", entry, refreshed: false };
+    }
+
+    try {
+      const refreshed = await DirectSrmScraper.scrapeWithAuthenticatedSession({
+        cookies: entry.sessionEntries,
+        authenticatedAt: entry.authenticatedAt || entry.timestamp,
+        lastUsedAt: entry.lastUsedAt || entry.timestamp,
+      });
+      const refreshedEntry: CacheEntry = {
+        attendance: refreshed.attendance,
+        marks: refreshed.marks,
+        internalMarks: refreshed.internalMarks,
+        unifiedSubjects: refreshed.unifiedSubjects,
+        sessionEntries: refreshed.sessionEntries,
+        authenticatedAt: entry.authenticatedAt || entry.timestamp,
+        lastUsedAt: Date.now(),
+        timestamp: Date.now(),
+        attendanceOutput: refreshed.attendanceOutput,
+        marksOutput: refreshed.marksOutput,
+        internalMarksOutput: refreshed.internalMarksOutput,
+      };
+      await this.ctx.storage.put(`portaldata:${sessionId}`, JSON.stringify(refreshedEntry));
+      return { state: "active", entry: refreshedEntry, refreshed: true };
+    } catch {
+      const staleEntry = { ...entry };
+      delete staleEntry.sessionEntries;
+      await this.ctx.storage.put(`portaldata:${sessionId}`, JSON.stringify(staleEntry));
+      return { state: "expired", entry: staleEntry, refreshed: false };
+    }
   }
 
   private async setAlarm(): Promise<void> {
@@ -436,7 +534,8 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     } catch {
       body = {};
     }
-    const sessionId = String(body.sessionId || "") || crypto.randomUUID();
+    const sessionId = String(body.sessionId || "") || cookieSessionId(request) || crypto.randomUUID();
+    body.sessionId = sessionId;
     const stub = env.SRM_SESSION.get(env.SRM_SESSION.idFromName(sessionId));
     return stub.fetch(new Request(request.url, { method: "POST", headers: request.headers, body: JSON.stringify(body) }));
   }
@@ -450,29 +549,35 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (request.method === "GET" && url.pathname === "/api/attendance") {
-    const sessionId = url.searchParams.get("sessionId");
+    const sessionId = url.searchParams.get("sessionId") || cookieSessionId(request);
     if (!sessionId) return jsonResponse({ success: false, error: "sessionId required" }, 400, headers);
+    const targetUrl = new URL(request.url);
+    targetUrl.searchParams.set("sessionId", sessionId);
     const stub = env.SRM_SESSION.get(env.SRM_SESSION.idFromName(sessionId));
-    return stub.fetch(request);
+    return stub.fetch(new Request(targetUrl.toString(), { method: "GET", headers: request.headers }));
   }
 
   if (request.method === "GET" && url.pathname === "/api/marks") {
-    const sessionId = url.searchParams.get("sessionId");
+    const sessionId = url.searchParams.get("sessionId") || cookieSessionId(request);
     if (!sessionId) return jsonResponse({ success: false, error: "sessionId required" }, 400, headers);
+    const targetUrl = new URL(request.url);
+    targetUrl.searchParams.set("sessionId", sessionId);
     const stub = env.SRM_SESSION.get(env.SRM_SESSION.idFromName(sessionId));
-    return stub.fetch(request);
+    return stub.fetch(new Request(targetUrl.toString(), { method: "GET", headers: request.headers }));
   }
 
   if (request.method === "GET" && url.pathname === "/api/internal-marks") {
-    const sessionId = url.searchParams.get("sessionId");
+    const sessionId = url.searchParams.get("sessionId") || cookieSessionId(request);
     if (!sessionId) return jsonResponse({ success: false, error: "sessionId required" }, 400, headers);
+    const targetUrl = new URL(request.url);
+    targetUrl.searchParams.set("sessionId", sessionId);
     const stub = env.SRM_SESSION.get(env.SRM_SESSION.idFromName(sessionId));
-    return stub.fetch(request);
+    return stub.fetch(new Request(targetUrl.toString(), { method: "GET", headers: request.headers }));
   }
 
   if (request.method === "POST" && url.pathname === "/api/logout") {
     const body = await request.json().catch(() => ({})) as Record<string, unknown>;
-    const sessionId = cleanText(String(body.sessionId || ""));
+    const sessionId = cleanText(String(body.sessionId || cookieSessionId(request) || ""));
     if (!sessionId) return jsonResponse({ success: false, error: "sessionId required" }, 400, headers);
     const stub = env.SRM_SESSION.get(env.SRM_SESSION.idFromName(sessionId));
     return stub.fetch(new Request(request.url, { method: "POST", headers: request.headers, body: JSON.stringify(body) }));

@@ -73,6 +73,7 @@ export type UnifiedSubjectRecord = {
     markObtained: number | null;
     maxMark: number | null;
     rawText: string;
+    components?: InternalMarkComponent[];
   };
   completedGrade?: {
     semester: number;
@@ -92,6 +93,12 @@ export type StudentPortalData = {
   sessionEntries: [string, string][];
 };
 
+export interface AuthenticatedPortalSession {
+  cookies: [string, string][];
+  authenticatedAt: number;
+  lastUsedAt: number;
+}
+
 export interface StoredPortalSession {
   cookies: [string, string][];
   nonce: string;
@@ -106,6 +113,18 @@ export interface StoredPortalSession {
   captchaImageBase64?: string;
 }
 
+export class PortalAuthError extends Error {
+  code: string;
+  requiresCaptcha: boolean;
+
+  constructor(message: string, code = "LOGIN_FAILED", requiresCaptcha = true) {
+    super(message);
+    this.name = "PortalAuthError";
+    this.code = code;
+    this.requiresCaptcha = requiresCaptcha;
+  }
+}
+
 export function cleanText(value: string): string {
   return value.replace(/\s+/g, " ").trim();
 }
@@ -117,6 +136,57 @@ export function parseNum(value: string): number {
 
 export function errMsg(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+export function errCode(error: unknown): string {
+  return error instanceof PortalAuthError ? error.code : "UNKNOWN_ERROR";
+}
+
+function classifyLoginError(message: string): string {
+  if (/captcha/i.test(message)) return "INVALID_CAPTCHA";
+  if (/password|credential|username|user\s*id|net\s*id|login/i.test(message)) {
+    return "INVALID_CREDENTIALS";
+  }
+  return "LOGIN_FAILED";
+}
+
+function extractPortalLoginError(html: string): string {
+  const $ = loadHtml(html);
+  const selectors = [
+    ".error",
+    ".errors",
+    ".alert",
+    ".alert-danger",
+    "#error",
+    "#err",
+    "[class*='error']",
+    "[id*='error']",
+    "font[color='red']",
+  ];
+
+  for (const selector of selectors) {
+    const text = cleanText($(selector).first().text());
+    if (text) return text;
+  }
+
+  const alertMatch = html.match(/alert\((['"`])([\s\S]*?)\1\)/i);
+  if (alertMatch?.[2]) return cleanText(alertMatch[2]);
+
+  const bodyText = cleanText($("body").text());
+  const knownMessages = [
+    /invalid\s+captcha[^.!\n]*/i,
+    /captcha\s+(?:is\s+)?(?:invalid|wrong|incorrect)[^.!\n]*/i,
+    /invalid\s+(?:username|password|credentials)[^.!\n]*/i,
+    /incorrect\s+(?:username|password|credentials)[^.!\n]*/i,
+    /user\s+(?:does\s+not\s+exist|not\s+found)[^.!\n]*/i,
+  ];
+
+  for (const pattern of knownMessages) {
+    const match = bodyText.match(pattern);
+    if (match?.[0]) return cleanText(match[0]);
+  }
+
+  return "Invalid credentials or incorrect captcha";
 }
 
 export function bytesToBase64(data: Uint8Array | ArrayBuffer): string {
@@ -358,6 +428,147 @@ export function parseInternalMarksTable(html: string): InternalMarkRow[] {
   return rows;
 }
 
+export function parseInternalMarkComponents(html: string): InternalMarkComponent[] {
+  const $ = loadHtml(html);
+  const components: InternalMarkComponent[] = [];
+
+  $("table").each((_, table) => {
+    const $table = $(table);
+    const headers = $table
+      .find("tr:first-child th, tr:first-child td")
+      .map((__, el) => cleanText($(el).text()).toLowerCase())
+      .get();
+
+    const titleIdx = headers.findIndex((h) => /component|assessment|test|exam|description|title|name/i.test(h));
+    const obtainedIdx = headers.findIndex((h) => /obtained|scored|score|marks\s*obtained|mark\s*obtained/i.test(h));
+    const maxIdx = headers.findIndex((h) => /max|total|out\s*of|maximum/i.test(h));
+
+    $table.find("tr").each((__, row) => {
+      const cells = $(row)
+        .find("td")
+        .map((___, el) => cleanText($(el).text()))
+        .get();
+      if (cells.length < 2) return;
+
+      const joined = cells.join(" ");
+      if (/no\s+record|component|assessment|obtained|maximum|total\s+mark/i.test(joined)) return;
+
+      const title = cells[titleIdx >= 0 ? titleIdx : 0] || "";
+      if (!title || /^\d+$/.test(title)) return;
+
+      let markObtained = NaN;
+      let maxMark = NaN;
+      const fractionCell = cells.find((cell) => /\d+(?:\.\d+)?\s*\/\s*\d+(?:\.\d+)?/.test(cell));
+
+      if (fractionCell) {
+        const [obtainedText, maxText] = fractionCell.split("/");
+        markObtained = parseNum(obtainedText);
+        maxMark = parseNum(maxText);
+      } else if (obtainedIdx >= 0 || maxIdx >= 0) {
+        markObtained = parseNum(cells[obtainedIdx >= 0 ? obtainedIdx : cells.length - 2] || "");
+        maxMark = parseNum(cells[maxIdx >= 0 ? maxIdx : cells.length - 1] || "");
+      } else {
+        const numericCells = cells
+          .map((cell, index) => ({ index, value: parseNum(cell) }))
+          .filter((cell) => Number.isFinite(cell.value) && cell.index !== (titleIdx >= 0 ? titleIdx : 0));
+        if (numericCells.length >= 2) {
+          markObtained = numericCells[numericCells.length - 2].value;
+          maxMark = numericCells[numericCells.length - 1].value;
+        } else if (numericCells.length === 1) {
+          markObtained = numericCells[0].value;
+          maxMark = 0;
+        }
+      }
+
+      if (!Number.isFinite(markObtained)) return;
+      components.push({
+        title,
+        markObtained,
+        maxMark: Number.isFinite(maxMark) ? maxMark : 0,
+      });
+    });
+  });
+
+  const seen = new Set<string>();
+  return components.filter((component) => {
+    const key = `${component.title}|${component.markObtained}|${component.maxMark}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+async function fetchInternalMarkComponents(
+  jar: CookieJar,
+  subjectId: string,
+  hiddenFields: Record<string, string>
+): Promise<InternalMarkComponent[]> {
+  const attempts: Record<string, string>[] = [
+    { subjectId },
+    { subjectid: subjectId },
+    { subject_id: subjectId },
+    { hidSubjectId: subjectId },
+    { hdnSubjectId: subjectId },
+    { courseId: subjectId },
+    { subId: subjectId },
+    { iden: subjectId },
+  ];
+
+  for (const attempt of attempts) {
+    const body = new URLSearchParams({
+      filter: "",
+      hdnFormDetails: hiddenFields.hdnFormDetails || "1",
+      csrfPreventionSalt: hiddenFields.csrfPreventionSalt || "",
+      ...attempt,
+    });
+
+    const res = await fetch(INTERNAL_MARKS_INNER_URL, {
+      method: "POST",
+      headers: {
+        Cookie: jar.getHeader(),
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": USER_AGENT,
+        Referer: INTERNAL_MARKS_URL,
+        Origin: PORTAL_ORIGIN,
+        "X-Requested-With": "XMLHttpRequest",
+      },
+      body: body.toString(),
+      redirect: "manual",
+    });
+
+    jar.setFromHeader(res.headers.get("set-cookie"));
+    const html = await res.text().catch(() => "");
+    if (!res.ok || !html || /youLogin\.jsp|name=["']password["']/i.test(html)) continue;
+
+    const components = parseInternalMarkComponents(html);
+    if (components.length > 0) return components;
+  }
+
+  return [];
+}
+
+async function attachInternalMarkComponents(
+  jar: CookieJar,
+  internalMarks: InternalMarkRow[],
+  hiddenFields: Record<string, string>
+): Promise<InternalMarkRow[]> {
+  const enriched: InternalMarkRow[] = [];
+  for (const row of internalMarks) {
+    if (!row.subjectId) {
+      enriched.push(row);
+      continue;
+    }
+
+    try {
+      const components = await fetchInternalMarkComponents(jar, row.subjectId, hiddenFields);
+      enriched.push(components.length > 0 ? { ...row, components } : row);
+    } catch {
+      enriched.push(row);
+    }
+  }
+  return enriched;
+}
+
 export function normalizeAttendanceOutput(attendance: AttendanceRow[], sourceUrl: string): string {
   const lines = attendance.map(
     (r) => `${r.code.padEnd(12)} | ${r.name.padEnd(45)} | ${String(r.attended).padStart(2)}/${String(r.total).padStart(2)} hrs (${r.percentage.toFixed(2)}%)`
@@ -385,13 +596,185 @@ export function normalizeInternalMarksOutput(internalMarks: InternalMarkRow[]): 
     return `=== INTERNAL MARK DETAILS ===\nStatus: No internal marks published yet for current semester.`;
   }
 
-  const lines = internalMarks.map(
-    (r) => `${r.code.padEnd(12)} | ${r.name.padEnd(45)} | Mark: ${r.rawMarkText}`
-  );
+  const lines = internalMarks.flatMap((r) => {
+    const summary = `${r.code.padEnd(12)} | ${r.name.padEnd(45)} | Mark: ${r.rawMarkText}`;
+    if (!r.components?.length) return [summary];
+    const details = r.components.map((c) => `  - ${c.title}: ${c.markObtained}/${c.maxMark || "N/A"}`);
+    return [summary, ...details];
+  });
   return `=== INTERNAL MARK DETAILS ===\n${lines.join("\n")}\nTotal Subjects: ${internalMarks.length}`;
 }
 
 export class DirectSrmScraper {
+  private static async scrapeAuthenticatedSession(jar: CookieJar): Promise<StudentPortalData> {
+    const hrdRes = await fetch(HRD_SYSTEM_URL, {
+      headers: {
+        Cookie: jar.getHeader(),
+        "User-Agent": USER_AGENT,
+        Referer: HOME_URL,
+      },
+      redirect: "manual",
+    });
+
+    jar.setFromHeader(hrdRes.headers.get("set-cookie"));
+    const hrdLocation = hrdRes.headers.get("location") || "";
+    const hrdHtml = await hrdRes.text();
+
+    if (
+      hrdLocation.includes("youLogin.jsp") ||
+      /loginManager\/youLogin\.jsp/i.test(hrdHtml) ||
+      /name=["'](?:username|password|captcha)["']/i.test(hrdHtml)
+    ) {
+      throw new Error("Authenticated portal session expired");
+    }
+
+    const hiddenFields: Record<string, string> = {};
+    const hiddenMatches = hrdHtml.matchAll(
+      /<input[^>]+type="hidden"[^>]+name="([^"]+)"[^>]+value="([^"]*)"/gi
+    );
+    for (const m of hiddenMatches) {
+      hiddenFields[m[1]] = m[2];
+    }
+
+    const attFormData = new URLSearchParams({
+      ...hiddenFields,
+      ddlReportType: "Student",
+      ddlAttendanceFor: "Student",
+      btnSubmit: "Submit",
+      __EVENTTARGET: "",
+      __EVENTARGUMENT: "",
+      __LASTFOCUS: "",
+    });
+
+    const attPromise = fetch(ATTENDANCE_URL, {
+      method: "POST",
+      headers: {
+        Cookie: jar.getHeader(),
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": USER_AGENT,
+        Referer: HRD_SYSTEM_URL,
+      },
+      body: attFormData.toString(),
+      redirect: "manual",
+    }).then(async (res) => {
+      jar.setFromHeader(res.headers.get("set-cookie"));
+      return res.text();
+    });
+
+    const marksPromise = fetch(MARKS_CREDITS_URL, {
+      method: "POST",
+      headers: {
+        Cookie: jar.getHeader(),
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": USER_AGENT,
+        Referer: HRD_SYSTEM_URL,
+      },
+      body: new URLSearchParams({
+        iden: "8",
+        filter: "",
+        hdnFormDetails: hiddenFields.hdnFormDetails || "1",
+        csrfPreventionSalt: hiddenFields.csrfPreventionSalt || "",
+      }).toString(),
+      redirect: "manual",
+    }).then(async (res) => {
+      jar.setFromHeader(res.headers.get("set-cookie"));
+      return res.text();
+    });
+
+    const internalMarksPromise = fetch(INTERNAL_MARKS_URL, {
+      method: "POST",
+      headers: {
+        Cookie: jar.getHeader(),
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": USER_AGENT,
+        Referer: HRD_SYSTEM_URL,
+      },
+      body: new URLSearchParams({
+        iden: "13",
+        filter: "",
+        hdnFormDetails: hiddenFields.hdnFormDetails || "1",
+        csrfPreventionSalt: hiddenFields.csrfPreventionSalt || "",
+      }).toString(),
+      redirect: "manual",
+    }).then(async (res) => {
+      jar.setFromHeader(res.headers.get("set-cookie"));
+      return res.text();
+    });
+
+    const [attHtml, marksHtml, internalHtml] = await Promise.all([
+      attPromise,
+      marksPromise,
+      internalMarksPromise,
+    ]);
+
+    const attendance = parseAttendanceTable(attHtml);
+    const marks = parseMarksTable(marksHtml);
+    const internalMarks = await attachInternalMarkComponents(
+      jar,
+      parseInternalMarksTable(internalHtml),
+      hiddenFields
+    );
+
+    const unifiedMap = new Map<string, UnifiedSubjectRecord>();
+
+    for (const att of attendance) {
+      unifiedMap.set(att.code, {
+        code: att.code,
+        name: att.name,
+        attendance: {
+          attended: att.attended,
+          total: att.total,
+          percentage: att.percentage,
+        },
+      });
+    }
+
+    for (const intMark of internalMarks) {
+      if (unifiedMap.has(intMark.code)) {
+        const item = unifiedMap.get(intMark.code)!;
+        item.internalMarks = {
+          markObtained: intMark.markObtained,
+          maxMark: intMark.maxMark,
+          rawText: intMark.rawMarkText,
+          components: intMark.components,
+        };
+      } else {
+        unifiedMap.set(intMark.code, {
+          code: intMark.code,
+          name: intMark.name,
+          internalMarks: {
+            markObtained: intMark.markObtained,
+            maxMark: intMark.maxMark,
+            rawText: intMark.rawMarkText,
+            components: intMark.components,
+          },
+        });
+      }
+    }
+
+    const attendanceOutput = normalizeAttendanceOutput(attendance, ATTENDANCE_URL);
+    const marksOutput = normalizeMarksOutput(marks);
+    const internalMarksOutput = normalizeInternalMarksOutput(internalMarks);
+
+    return {
+      attendance,
+      attendanceOutput,
+      marks,
+      marksOutput,
+      internalMarks,
+      internalMarksOutput,
+      unifiedSubjects: Array.from(unifiedMap.values()),
+      sessionEntries: jar.getEntries(),
+    };
+  }
+
+  static async scrapeWithAuthenticatedSession(
+    session: AuthenticatedPortalSession | [string, string][]
+  ): Promise<StudentPortalData> {
+    const cookies = Array.isArray(session) ? session : session.cookies;
+    return this.scrapeAuthenticatedSession(new CookieJar(cookies));
+  }
+
   static async fetchCaptchaSession(): Promise<StoredPortalSession> {
     const jar = new CookieJar();
     const loadTime = Date.now();
@@ -524,160 +907,10 @@ export class DirectSrmScraper {
 
     if (!loc || loc.includes("youLogin.jsp")) {
       const responseHtml = await loginRes.text().catch(() => "");
-      const errorText =
-        responseHtml.match(/<div class="[^"]*error[^"]*">([\s\S]*?)<\/div>/i)?.[1] ||
-        "Invalid credentials or incorrect captcha";
-      throw new Error(cleanText(errorText));
+      const errorText = extractPortalLoginError(responseHtml);
+      throw new PortalAuthError(errorText, classifyLoginError(errorText), true);
     }
 
-    // Step 2: Access HRDSystem.jsp
-    const hrdRes = await fetch(HRD_SYSTEM_URL, {
-      headers: {
-        Cookie: jar.getHeader(),
-        "User-Agent": USER_AGENT,
-        Referer: HOME_URL,
-      },
-      redirect: "manual",
-    });
-
-    jar.setFromHeader(hrdRes.headers.get("set-cookie"));
-    const hrdHtml = await hrdRes.text();
-
-    const hiddenFields: Record<string, string> = {};
-    const hiddenMatches = hrdHtml.matchAll(
-      /<input[^>]+type="hidden"[^>]+name="([^"]+)"[^>]+value="([^"]*)"/gi
-    );
-    for (const m of hiddenMatches) {
-      hiddenFields[m[1]] = m[2];
-    }
-
-    // Step 3: Fetch Attendance Details
-    const attFormData = new URLSearchParams({
-      ...hiddenFields,
-      ddlReportType: "Student",
-      ddlAttendanceFor: "Student",
-      btnSubmit: "Submit",
-      __EVENTTARGET: "",
-      __EVENTARGUMENT: "",
-      __LASTFOCUS: "",
-    });
-
-    const attPromise = fetch(ATTENDANCE_URL, {
-      method: "POST",
-      headers: {
-        Cookie: jar.getHeader(),
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": USER_AGENT,
-        Referer: HRD_SYSTEM_URL,
-      },
-      body: attFormData.toString(),
-      redirect: "manual",
-    }).then(async (res) => {
-      jar.setFromHeader(res.headers.get("set-cookie"));
-      return res.text();
-    });
-
-    // Step 4: Fetch All Semesters Marks & Credits (Form ID 8)
-    const marksPromise = fetch(MARKS_CREDITS_URL, {
-      method: "POST",
-      headers: {
-        Cookie: jar.getHeader(),
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": USER_AGENT,
-        Referer: HRD_SYSTEM_URL,
-      },
-      body: new URLSearchParams({
-        iden: "8",
-        filter: "",
-        hdnFormDetails: hiddenFields.hdnFormDetails || "1",
-        csrfPreventionSalt: hiddenFields.csrfPreventionSalt || "",
-      }).toString(),
-      redirect: "manual",
-    }).then(async (res) => {
-      jar.setFromHeader(res.headers.get("set-cookie"));
-      return res.text();
-    });
-
-    // Step 5: Fetch Internal Marks (Form ID 13)
-    const internalMarksPromise = fetch(INTERNAL_MARKS_URL, {
-      method: "POST",
-      headers: {
-        Cookie: jar.getHeader(),
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": USER_AGENT,
-        Referer: HRD_SYSTEM_URL,
-      },
-      body: new URLSearchParams({
-        iden: "13",
-        filter: "",
-        hdnFormDetails: hiddenFields.hdnFormDetails || "1",
-        csrfPreventionSalt: hiddenFields.csrfPreventionSalt || "",
-      }).toString(),
-      redirect: "manual",
-    }).then(async (res) => {
-      jar.setFromHeader(res.headers.get("set-cookie"));
-      return res.text();
-    });
-
-    const [attHtml, marksHtml, internalHtml] = await Promise.all([
-      attPromise,
-      marksPromise,
-      internalMarksPromise,
-    ]);
-
-    const attendance = parseAttendanceTable(attHtml);
-    const marks = parseMarksTable(marksHtml);
-    const internalMarks = parseInternalMarksTable(internalHtml);
-
-    // Map unified subjects
-    const unifiedMap = new Map<string, UnifiedSubjectRecord>();
-
-    for (const att of attendance) {
-      unifiedMap.set(att.code, {
-        code: att.code,
-        name: att.name,
-        attendance: {
-          attended: att.attended,
-          total: att.total,
-          percentage: att.percentage,
-        },
-      });
-    }
-
-    for (const intMark of internalMarks) {
-      if (unifiedMap.has(intMark.code)) {
-        const item = unifiedMap.get(intMark.code)!;
-        item.internalMarks = {
-          markObtained: intMark.markObtained,
-          maxMark: intMark.maxMark,
-          rawText: intMark.rawMarkText,
-        };
-      } else {
-        unifiedMap.set(intMark.code, {
-          code: intMark.code,
-          name: intMark.name,
-          internalMarks: {
-            markObtained: intMark.markObtained,
-            maxMark: intMark.maxMark,
-            rawText: intMark.rawMarkText,
-          },
-        });
-      }
-    }
-
-    const attendanceOutput = normalizeAttendanceOutput(attendance, ATTENDANCE_URL);
-    const marksOutput = normalizeMarksOutput(marks);
-    const internalMarksOutput = normalizeInternalMarksOutput(internalMarks);
-
-    return {
-      attendance,
-      attendanceOutput,
-      marks,
-      marksOutput,
-      internalMarks,
-      internalMarksOutput,
-      unifiedSubjects: Array.from(unifiedMap.values()),
-      sessionEntries: jar.getEntries(),
-    };
+    return this.scrapeAuthenticatedSession(jar);
   }
 }

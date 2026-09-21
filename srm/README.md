@@ -1,77 +1,164 @@
 # SRM Portal Scraper
 
-This is a local, allowlisted Playwright flow for data you are authorized to access.
+Direct HTTP scraper and local API for SRMIST Student Portal data.
 
-## Privacy behavior
+The current implementation does not keep asking users to solve CAPTCHA after every request. Users solve CAPTCHA during login, then the server stores the authenticated SRM cookies server-side and reuses them for attendance, marks, and internal marks until SRM expires the portal session.
 
-- The official SRM portal handles login and CAPTCHA in a visible browser window.
-- The script never fills, reads, stores, or prints credentials or CAPTCHA values.
-- Each run uses a temporary browser context; cookies are discarded when it exits.
-- Only URLs listed in `src/config.ts` are visited after login.
-- Results are written to the local `output/` directory.
+## What To Store On Clients
 
-## Setup
+Store only the app session id.
+
+| Client | Store | Do not store |
+|---|---|---|
+| Browser | `srm_session_id` cookie or returned `sessionId` | SRM portal cookies, password |
+| Android | returned `sessionId` in app cache/storage | SRM portal cookies, password |
+
+SRM portal cookies are intentionally kept on the server:
+
+- Local daemon: in memory only.
+- Cloudflare Worker: Durable Object storage.
+
+Send only the Student Portal NetID prefix to login, for example `ag0892`.
+If the user enters `ag0892@srmist.edu.in` in the web app, strip the domain before calling this API.
+
+## Local Setup
 
 Requires Node.js 20 or newer.
 
 ```bash
 npm install
-npx playwright install chromium
+npm run dev
 ```
 
-If you want the Python login bot, also install:
+The local API runs on:
+
+```text
+http://127.0.0.1:8787
+```
+
+## API Flow
+
+### 1. Get CAPTCHA
+
+```http
+GET /api/captcha
+```
+
+Response:
+
+```json
+{
+  "success": true,
+  "sessionId": "uuid",
+  "captchaImage": "base64...",
+  "captchaDataUrl": "data:image/png;base64,..."
+}
+```
+
+Browser clients also receive a `srm_session_id` cookie.
+
+### 2. Login
+
+```http
+POST /api/login
+Content-Type: application/json
+```
+
+```json
+{
+  "netId": "ag0892",
+  "password": "portal-password",
+  "captcha": "Qv6Gec",
+  "sessionId": "uuid"
+}
+```
+
+On success, the server stores the authenticated SRM cookies and returns the scraped data.
+Internal marks include `components` when SRM's "view details" response is available:
+
+```json
+{
+  "code": "21CSC204J",
+  "name": "Design and Analysis of Algorithms",
+  "rawMarkText": "45/50",
+  "markObtained": 45,
+  "maxMark": 50,
+  "components": [
+    { "title": "CT1", "markObtained": 18, "maxMark": 20 },
+    { "title": "Assignment", "markObtained": 9, "maxMark": 10 }
+  ]
+}
+```
+
+### 3. Reuse Session
+
+```http
+GET /api/attendance?sessionId=uuid
+GET /api/marks?sessionId=uuid
+GET /api/internal-marks?sessionId=uuid
+```
+
+If the SRM cookies are still valid, the server refreshes from SRM and returns:
+
+```json
+{
+  "success": true,
+  "cached": false,
+  "refreshed": true
+}
+```
+
+## Invalid Cookies / Expired Session
+
+If SRM rejects the stored cookies, the API returns:
+
+```json
+{
+  "success": false,
+  "error": "Portal session expired. Please log in again.",
+  "errorCode": "SESSION_EXPIRED",
+  "sessionExpired": true,
+  "staleDataAvailable": true
+}
+```
+
+Client behavior:
+
+1. Clear the cached `sessionId`.
+2. Show the student portal login/CAPTCHA form again.
+3. Call `/api/captcha`.
+4. Submit `/api/login` with the fresh CAPTCHA.
+
+The expired-session response may include last-known cached data. Treat that data as display-only, not as a valid login.
+
+## Login Error Codes
+
+| Code | Meaning |
+|---|---|
+| `CAPTCHA_REQUIRED` | Missing CAPTCHA answer |
+| `INVALID_CAPTCHA` | SRM rejected the CAPTCHA |
+| `INVALID_CREDENTIALS` | SRM rejected username/password |
+| `LOGIN_FAILED` | Login failed but the portal message was not classifiable |
+| `SESSION_EXPIRED` | Stored SRM cookies are invalid |
+| `SESSION_NOT_FOUND` | No app session exists for the supplied id |
+| `UNKNOWN_ERROR` | Unexpected server error |
+
+Login failures return a fresh CAPTCHA when possible.
+
+## Useful Commands
 
 ```bash
-py -3 -m pip install -r python/requirements.txt
-py -3 -m playwright install chromium
+npm run dev
+npx tsc --noEmit
 ```
 
-## Discover permitted tabs
+Cloudflare Worker:
 
 ```bash
-npm run discover
+cd cloudflare
+npm install
+npm run typecheck
+npm run dev
 ```
 
-The browser opens the official login page. Enter the credentials and solve the CAPTCHA directly in that page, then click **Login**. The script detects the successful navigation automatically. Candidate same-origin links are saved to `output/discovered-tabs.json`.
-
-Review that file and copy only the pages you are authorized to collect into `src/config.ts` as `ALLOWED_TABS` entries.
-
-## Scrape one page
-
-To choose a page interactively from links visible after login:
-
-```bash
-npm run choose
-```
-
-To provide one exact portal path or URL:
-
-```bash
-npm start -- --page "/path/from-the-portal"
-```
-
-Only `https://sp.srmist.edu.in` URLs are accepted. The selected page is saved as one JSON file.
-
-## Scrape the allowlist
-
-```bash
-npm start
-```
-
-The scraper visits each configured page and saves visible tables and page text as JSON. It stops if a configured URL leaves the SRM portal origin or if the session is no longer logged in.
-
-## Python login bot
-
-To log in with human-like typing and save a fresh session:
-
-```bash
-py -3 python/srm_attendance_bot.py login
-```
-
-To log in and immediately scrape attendance:
-
-```bash
-py -3 python/srm_attendance_bot.py attendance
-```
-
-Do not commit the `output/` directory if it contains personal student data.
+Do not commit output or temporary files that contain personal portal data.
