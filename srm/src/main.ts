@@ -94,7 +94,12 @@ async function main() {
     console.log(`\n[+] Full student data JSON saved to: ${outJsonPath}`);
   } catch (err) {
     console.error(`\n[-] Login / Scrape Error: ${(err as Error).message}`);
-    process.exit(1);
+    process.exitCode = 1;
+  } finally {
+    fs.rmSync(captchaPath, { force: true });
+    try {
+      fs.rmdirSync(tempDir);
+    } catch {}
   }
 }
 

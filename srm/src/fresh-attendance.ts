@@ -2,11 +2,12 @@ import http from "http";
 import { DirectSrmScraper, StudentPortalData, cleanText, errCode, errMsg } from "../cloudflare/src/scraper.js";
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 8787;
+const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:3000";
 const sessions = new Map<string, any>();
 const cache = new Map<string, StudentPortalData>();
 const authenticatedSessions = new Map<string, { cookies: [string, string][]; authenticatedAt: number; lastUsedAt: number }>();
 
-function sessionCookie(sessionId: string, maxAgeSeconds = 300): string {
+function sessionCookie(sessionId: string, maxAgeSeconds = 60 * 60 * 24 * 365): string {
   return `srm_session_id=${encodeURIComponent(sessionId)}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; SameSite=Lax`;
 }
 
@@ -23,7 +24,8 @@ function cookieSessionId(req: http.IncomingMessage): string | null {
 function sendJson(res: http.ServerResponse, data: unknown, status = 200, extraHeaders: Record<string, string> = {}) {
   res.writeHead(status, {
     "Content-Type": "application/json",
-    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Origin": FRONTEND_ORIGIN,
+    Vary: "Origin",
     "Access-Control-Allow-Credentials": "true",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
@@ -58,7 +60,8 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === "OPTIONS") {
     res.writeHead(204, {
-      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Origin": FRONTEND_ORIGIN,
+      Vary: "Origin",
       "Access-Control-Allow-Credentials": "true",
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type",
@@ -243,6 +246,26 @@ const server = http.createServer(async (req, res) => {
       }, 401, { "Set-Cookie": expiredSessionCookie() });
     }
     return sendJson(res, { success: false, error: "No active session found. Please log in again.", errorCode: "SESSION_NOT_FOUND", sessionExpired: true }, 401);
+  }
+
+  if (req.method === "POST" && (url.pathname === "/logout" || url.pathname === "/api/logout")) {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      let sessionId = cookieSessionId(req) || "";
+      try {
+        sessionId = String(JSON.parse(body || "{}").sessionId || sessionId);
+      } catch {}
+      if (sessionId) {
+        sessions.delete(sessionId);
+        cache.delete(sessionId);
+        authenticatedSessions.delete(sessionId);
+      }
+      sendJson(res, { success: true, message: "Logged out successfully" }, 200, {
+        "Set-Cookie": expiredSessionCookie(),
+      });
+    });
+    return;
   }
 
   sendJson(res, { success: false, error: "Not found" }, 404);

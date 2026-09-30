@@ -15,7 +15,7 @@ import {
 
 const ALARM_STEP_MS = 30_000;
 const SESSION_POOL_SIZE = 2;
-const CACHE_TTL_SECONDS = 300;
+const SESSION_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 365;
 
 export interface Env {
   BROWSER: Fetcher;
@@ -47,7 +47,7 @@ function corsHeaders(origin: string | null): Record<string, string> {
   };
 }
 
-function sessionCookie(sessionId: string, maxAgeSeconds = CACHE_TTL_SECONDS): string {
+function sessionCookie(sessionId: string, maxAgeSeconds = SESSION_COOKIE_MAX_AGE_SECONDS): string {
   return `srm_session_id=${encodeURIComponent(sessionId)}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; Secure; SameSite=None`;
 }
 

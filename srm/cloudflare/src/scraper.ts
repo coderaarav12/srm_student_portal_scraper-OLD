@@ -41,6 +41,7 @@ export type InternalMarkComponent = {
   title: string;
   markObtained: number;
   maxMark: number;
+  enteredOn?: string;
 };
 
 export type InternalMarkRow = {
@@ -50,6 +51,8 @@ export type InternalMarkRow = {
   maxMark: number | null;
   rawMarkText: string;
   subjectId?: string;
+  /** Portal callback captured from the View Details control for backend diagnostics. */
+  detailCall?: string;
   components?: InternalMarkComponent[];
 };
 
@@ -135,7 +138,17 @@ export function parseNum(value: string): number {
 }
 
 export function errMsg(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  if (!(error instanceof Error)) return String(error);
+  const cause = (error as Error & { cause?: unknown }).cause;
+  return cause === undefined ? error.message : `${error.message}: ${errMsg(cause)}`;
+}
+
+async function fetchPortal(url: string, init: RequestInit, stage: string): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    throw new Error(`${stage} request failed`, { cause: error });
+  }
 }
 
 export function errCode(error: unknown): string {
@@ -419,6 +432,7 @@ export function parseInternalMarksTable(html: string): InternalMarkRow[] {
         maxMark: Number.isFinite(maxMark) ? maxMark : null,
         rawMarkText,
         subjectId,
+        ...(onclick ? { detailCall: onclick } : {}),
       });
     });
 
@@ -440,6 +454,7 @@ export function parseInternalMarkComponents(html: string): InternalMarkComponent
       .get();
 
     const titleIdx = headers.findIndex((h) => /component|assessment|test|exam|description|title|name/i.test(h));
+    const enteredOnIdx = headers.findIndex((h) => /entered\s*on|date|submitted\s*on/i.test(h));
     const obtainedIdx = headers.findIndex((h) => /obtained|scored|score|marks\s*obtained|mark\s*obtained/i.test(h));
     const maxIdx = headers.findIndex((h) => /max|total|out\s*of|maximum/i.test(h));
 
@@ -451,10 +466,11 @@ export function parseInternalMarkComponents(html: string): InternalMarkComponent
       if (cells.length < 2) return;
 
       const joined = cells.join(" ");
-      if (/no\s+record|component|assessment|obtained|maximum|total\s+mark/i.test(joined)) return;
+      if (/no\s+record/i.test(joined)) return;
 
       const title = cells[titleIdx >= 0 ? titleIdx : 0] || "";
       if (!title || /^\d+$/.test(title)) return;
+      const enteredOn = enteredOnIdx >= 0 ? cells[enteredOnIdx] || undefined : undefined;
 
       let markObtained = NaN;
       let maxMark = NaN;
@@ -485,13 +501,14 @@ export function parseInternalMarkComponents(html: string): InternalMarkComponent
         title,
         markObtained,
         maxMark: Number.isFinite(maxMark) ? maxMark : 0,
+        ...(enteredOn ? { enteredOn } : {}),
       });
     });
   });
 
   const seen = new Set<string>();
   return components.filter((component) => {
-    const key = `${component.title}|${component.markObtained}|${component.maxMark}`;
+    const key = `${component.enteredOn || ""}|${component.title}|${component.markObtained}|${component.maxMark}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -500,41 +517,44 @@ export function parseInternalMarkComponents(html: string): InternalMarkComponent
 
 async function fetchInternalMarkComponents(
   jar: CookieJar,
-  subjectId: string,
+  row: InternalMarkRow,
   hiddenFields: Record<string, string>
 ): Promise<InternalMarkComponent[]> {
+  const subjectId = row.subjectId!;
+  
+  // Extract status parameter from detailCall: funViewComponentWiseMarks(argSubjectId, argSubjectCode, argSubjectDesc, argStatus)
+  const statusMatch = row.detailCall?.match(
+    /funViewComponentWiseMarks\s*\(\s*['"]?[^'",]+['"]?\s*,\s*['"]?[^'",]+['"]?\s*,\s*['"]?[^'",]+['"]?\s*,\s*['"]?([^'",)]+)['"]?\s*\)/
+  );
+  const status = statusMatch ? statusMatch[1].trim() : "2";
+
+  // The portal's funViewComponentWiseMarks sends:
+  // appParameter.push({name: "iden", value: 1});
+  // appParameter.push({name: "hdnSubjectId", value: argSubjectId});
+  // appParameter.push({name: "status", value: argStatus});
   const attempts: Record<string, string>[] = [
-    { subjectId },
-    { subjectid: subjectId },
-    { subject_id: subjectId },
-    { hidSubjectId: subjectId },
-    { hdnSubjectId: subjectId },
-    { courseId: subjectId },
-    { subId: subjectId },
-    { iden: subjectId },
+    { iden: "1", hdnSubjectId: subjectId, status },
+    { iden: "1", hdnSubjectId: subjectId, status: "2" },
+    { iden: "1", hdnSubjectId: subjectId },
   ];
 
   for (const attempt of attempts) {
-    const body = new URLSearchParams({
-      filter: "",
-      hdnFormDetails: hiddenFields.hdnFormDetails || "1",
-      csrfPreventionSalt: hiddenFields.csrfPreventionSalt || "",
-      ...attempt,
-    });
+    const body = new URLSearchParams(attempt);
 
-    const res = await fetch(INTERNAL_MARKS_INNER_URL, {
+    const res = await fetchPortal(INTERNAL_MARKS_INNER_URL, {
       method: "POST",
       headers: {
         Cookie: jar.getHeader(),
-        "Content-Type": "application/x-www-form-urlencoded",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
         "User-Agent": USER_AGENT,
         Referer: INTERNAL_MARKS_URL,
         Origin: PORTAL_ORIGIN,
         "X-Requested-With": "XMLHttpRequest",
+        Accept: "text/html, */*; q=0.01",
       },
       body: body.toString(),
       redirect: "manual",
-    });
+    }, "Internal mark component details");
 
     jar.setFromHeader(res.headers.get("set-cookie"));
     const html = await res.text().catch(() => "");
@@ -560,7 +580,7 @@ async function attachInternalMarkComponents(
     }
 
     try {
-      const components = await fetchInternalMarkComponents(jar, row.subjectId, hiddenFields);
+      const components = await fetchInternalMarkComponents(jar, row, hiddenFields);
       enriched.push(components.length > 0 ? { ...row, components } : row);
     } catch {
       enriched.push(row);
@@ -599,7 +619,7 @@ export function normalizeInternalMarksOutput(internalMarks: InternalMarkRow[]): 
   const lines = internalMarks.flatMap((r) => {
     const summary = `${r.code.padEnd(12)} | ${r.name.padEnd(45)} | Mark: ${r.rawMarkText}`;
     if (!r.components?.length) return [summary];
-    const details = r.components.map((c) => `  - ${c.title}: ${c.markObtained}/${c.maxMark || "N/A"}`);
+    const details = r.components.map((c) => `  - ${c.enteredOn ? `${c.enteredOn} | ` : ""}${c.title}: ${c.markObtained}/${c.maxMark || "N/A"}`);
     return [summary, ...details];
   });
   return `=== INTERNAL MARK DETAILS ===\n${lines.join("\n")}\nTotal Subjects: ${internalMarks.length}`;
@@ -607,14 +627,14 @@ export function normalizeInternalMarksOutput(internalMarks: InternalMarkRow[]): 
 
 export class DirectSrmScraper {
   private static async scrapeAuthenticatedSession(jar: CookieJar): Promise<StudentPortalData> {
-    const hrdRes = await fetch(HRD_SYSTEM_URL, {
+    const hrdRes = await fetchPortal(HRD_SYSTEM_URL, {
       headers: {
         Cookie: jar.getHeader(),
         "User-Agent": USER_AGENT,
         Referer: HOME_URL,
       },
       redirect: "manual",
-    });
+    }, "Authenticated portal page");
 
     jar.setFromHeader(hrdRes.headers.get("set-cookie"));
     const hrdLocation = hrdRes.headers.get("location") || "";
@@ -646,7 +666,7 @@ export class DirectSrmScraper {
       __LASTFOCUS: "",
     });
 
-    const attPromise = fetch(ATTENDANCE_URL, {
+    const attPromise = fetchPortal(ATTENDANCE_URL, {
       method: "POST",
       headers: {
         Cookie: jar.getHeader(),
@@ -656,12 +676,12 @@ export class DirectSrmScraper {
       },
       body: attFormData.toString(),
       redirect: "manual",
-    }).then(async (res) => {
+    }, "Attendance report").then(async (res) => {
       jar.setFromHeader(res.headers.get("set-cookie"));
       return res.text();
     });
 
-    const marksPromise = fetch(MARKS_CREDITS_URL, {
+    const marksPromise = fetchPortal(MARKS_CREDITS_URL, {
       method: "POST",
       headers: {
         Cookie: jar.getHeader(),
@@ -676,12 +696,12 @@ export class DirectSrmScraper {
         csrfPreventionSalt: hiddenFields.csrfPreventionSalt || "",
       }).toString(),
       redirect: "manual",
-    }).then(async (res) => {
+    }, "Semester marks report").then(async (res) => {
       jar.setFromHeader(res.headers.get("set-cookie"));
       return res.text();
     });
 
-    const internalMarksPromise = fetch(INTERNAL_MARKS_URL, {
+    const internalMarksPromise = fetchPortal(INTERNAL_MARKS_URL, {
       method: "POST",
       headers: {
         Cookie: jar.getHeader(),
@@ -696,7 +716,7 @@ export class DirectSrmScraper {
         csrfPreventionSalt: hiddenFields.csrfPreventionSalt || "",
       }).toString(),
       redirect: "manual",
-    }).then(async (res) => {
+    }, "Internal marks report").then(async (res) => {
       jar.setFromHeader(res.headers.get("set-cookie"));
       return res.text();
     });
@@ -779,9 +799,9 @@ export class DirectSrmScraper {
     const jar = new CookieJar();
     const loadTime = Date.now();
 
-    const loginRes = await fetch(LOGIN_URL, {
+    const loginRes = await fetchPortal(LOGIN_URL, {
       headers: { "User-Agent": USER_AGENT },
-    });
+    }, "Portal login page");
 
     jar.setFromHeader(loginRes.headers.get("set-cookie"));
     const html = await loginRes.text();
@@ -803,7 +823,7 @@ export class DirectSrmScraper {
     const domainProof = btoa(`${nonce}:sp.srmist.edu.in`);
     const captchaUrl = `${PORTAL_ORIGIN}${dataSrc}`;
 
-    const captchaRes = await fetch(captchaUrl, {
+    const captchaRes = await fetchPortal(captchaUrl, {
       headers: {
         Cookie: jar.getHeader(),
         "X-Domain-Proof": domainProof,
@@ -811,7 +831,7 @@ export class DirectSrmScraper {
         "User-Agent": USER_AGENT,
         Referer: LOGIN_URL,
       },
-    });
+    }, "Portal CAPTCHA image");
 
     if (!captchaRes.ok) {
       throw new Error(`Failed to fetch captcha: HTTP ${captchaRes.status}`);
@@ -889,7 +909,7 @@ export class DirectSrmScraper {
     if (session.captchaFieldName) formData.append(session.captchaFieldName, captchaFieldValue);
     formData.append("telemetryPayload", telemetryPayload);
 
-    const loginRes = await fetch(LOGIN_SERVLET_URL, {
+    const loginRes = await fetchPortal(LOGIN_SERVLET_URL, {
       method: "POST",
       headers: {
         Cookie: jar.getHeader(),
@@ -900,7 +920,7 @@ export class DirectSrmScraper {
       },
       body: formData.toString(),
       redirect: "manual",
-    });
+    }, "Portal login submission");
 
     jar.setFromHeader(loginRes.headers.get("set-cookie"));
     const loc = loginRes.headers.get("location");

@@ -84,8 +84,8 @@ Internal marks include `components` when SRM's "view details" response is availa
   "markObtained": 45,
   "maxMark": 50,
   "components": [
-    { "title": "CT1", "markObtained": 18, "maxMark": 20 },
-    { "title": "Assignment", "markObtained": 9, "maxMark": 10 }
+    { "title": "CT1", "markObtained": 18, "maxMark": 20, "enteredOn": "28/Sep/2026" },
+    { "title": "Assignment", "markObtained": 9, "maxMark": 10, "enteredOn": "29/Sep/2026" }
   ]
 }
 ```

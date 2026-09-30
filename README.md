@@ -205,7 +205,8 @@ Authenticates the user using their NetID, password, and solved CAPTCHA, and imme
         {
           "title": "CT1",
           "markObtained": 18,
-          "maxMark": 20
+          "maxMark": 20,
+          "enteredOn": "28/Sep/2026"
         },
         {
           "title": "Assignment",
