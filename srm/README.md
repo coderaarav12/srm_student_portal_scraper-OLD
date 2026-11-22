@@ -1,61 +1,52 @@
-# SRM Portal Scraper
+# SRM Portal Scraper (local API)
 
-Direct HTTP scraper and local API for SRMIST Student Portal data.
+Browser-assisted login + direct-HTTP scraper for the SRMIST Student Portal.
 
-The current implementation does not keep asking users to solve CAPTCHA after every request. Users solve CAPTCHA during login, then the server stores the authenticated SRM cookies server-side and reuses them for attendance, marks, and internal marks until SRM expires the portal session.
+The portal now blocks plain HTTP logins (WAF cookie, `secureToken`, interaction
+telemetry), so login runs in a real Chromium session. After login, the portal
+cookies are stored server-side and every report is fetched over plain HTTP.
 
-## What To Store On Clients
+Users solve the CAPTCHA **once**. The session is persisted to `.sessions.json`
+and kept warm by a periodic keep-alive request, so it survives restarts until
+SRM invalidates it.
 
-Store only the app session id.
+See the [root README](../README.md) for the full documentation.
 
-| Client | Store | Do not store |
-|---|---|---|
-| Browser | `srm_session_id` cookie or returned `sessionId` | SRM portal cookies, password |
-| Android | returned `sessionId` in app cache/storage | SRM portal cookies, password |
-
-SRM portal cookies are intentionally kept on the server:
-
-- Local daemon: in memory only.
-- Cloudflare Worker: Durable Object storage.
-
-Send only the Student Portal NetID prefix to login, for example `ag0892`.
-If the user enters `ag0892@srmist.edu.in` in the web app, strip the domain before calling this API.
-
-## Local Setup
-
-Requires Node.js 20 or newer.
+## Local setup
 
 ```bash
 npm install
-npm run dev
+npx tsx src/fresh-attendance.ts
 ```
 
-The local API runs on:
+Runs on `http://127.0.0.1:8787`.
 
-```text
-http://127.0.0.1:8787
+Requires Chrome or Edge. If neither is installed:
+
+```bash
+npx playwright install chromium
 ```
 
-## API Flow
+## API flow
 
-### 1. Get CAPTCHA
+### 1. CAPTCHA
 
 ```http
 GET /api/captcha
 ```
 
-Response:
-
 ```json
 {
   "success": true,
   "sessionId": "uuid",
+  "loginMode": "browser",
+  "expiresInSeconds": 300,
   "captchaImage": "base64...",
   "captchaDataUrl": "data:image/png;base64,..."
 }
 ```
 
-Browser clients also receive a `srm_session_id` cookie.
+Takes ~5–10 s because a browser is launched. The page stays open for 5 minutes.
 
 ### 2. Login
 
@@ -73,44 +64,36 @@ Content-Type: application/json
 }
 ```
 
-On success, the server stores the authenticated SRM cookies and returns the scraped data.
-Internal marks include `components` when SRM's "view details" response is available:
+Takes ~15–25 s. On success the server stores the portal cookies and returns the
+scraped data.
 
-```json
-{
-  "code": "21CSC204J",
-  "name": "Design and Analysis of Algorithms",
-  "rawMarkText": "45/50",
-  "markObtained": 45,
-  "maxMark": 50,
-  "components": [
-    { "title": "CT1", "markObtained": 18, "maxMark": 20, "enteredOn": "28/Sep/2026" },
-    { "title": "Assignment", "markObtained": 9, "maxMark": 10, "enteredOn": "29/Sep/2026" }
-  ]
-}
-```
+On failure a fresh CAPTCHA is returned with `errorCode: "LOGIN_FAILED"`.
+The portal returns the same generic message for a wrong password and a wrong
+CAPTCHA, so the API does not try to distinguish them.
 
-### 3. Reuse Session
+### 3. Reuse the session
 
 ```http
 GET /api/attendance?sessionId=uuid
 GET /api/marks?sessionId=uuid
 GET /api/internal-marks?sessionId=uuid
+GET /api/session?sessionId=uuid
 ```
-
-If the SRM cookies are still valid, the server refreshes from SRM and returns:
 
 ```json
-{
-  "success": true,
-  "cached": false,
-  "refreshed": true
-}
+{ "success": true, "cached": false, "refreshed": true }
 ```
 
-## Invalid Cookies / Expired Session
+### 4. Logout
 
-If SRM rejects the stored cookies, the API returns:
+```http
+POST /api/logout
+{ "sessionId": "uuid" }
+```
+
+Deletes the stored cookies, cached data and any open browser page.
+
+## Expired session
 
 ```json
 {
@@ -125,34 +108,41 @@ If SRM rejects the stored cookies, the API returns:
 Client behavior:
 
 1. Clear the cached `sessionId`.
-2. Show the student portal login/CAPTCHA form again.
-3. Call `/api/captcha`.
-4. Submit `/api/login` with the fresh CAPTCHA.
+2. Call `/api/captcha`.
+3. Show the new CAPTCHA and submit `/api/login`.
 
-The expired-session response may include last-known cached data. Treat that data as display-only, not as a valid login.
+Any data in the response is last-known data for display only.
 
-## Login Error Codes
+## Error codes
 
 | Code | Meaning |
 |---|---|
 | `CAPTCHA_REQUIRED` | Missing CAPTCHA answer |
-| `INVALID_CAPTCHA` | SRM rejected the CAPTCHA |
-| `INVALID_CREDENTIALS` | SRM rejected username/password |
-| `LOGIN_FAILED` | Login failed but the portal message was not classifiable |
-| `SESSION_EXPIRED` | Stored SRM cookies are invalid |
-| `SESSION_NOT_FOUND` | No app session exists for the supplied id |
+| `LOGIN_FAILED` | Portal rejected the attempt (password or CAPTCHA) |
+| `SESSION_EXPIRED` | Stored portal cookies are invalid |
+| `SESSION_NOT_FOUND` | No open login page or no matching session |
 | `UNKNOWN_ERROR` | Unexpected server error |
 
-Login failures return a fresh CAPTCHA when possible.
+## Configuration
 
-## Useful Commands
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `8787` | HTTP port |
+| `FRONTEND_ORIGIN` | `http://localhost:3000` | CORS origin |
+| `KEEPALIVE_MS` | `600000` | Keep-alive interval |
+| `SESSION_STORE` | `./.sessions.json` | Cookie store path |
+| `LOGIN_IDLE_MS` | `300000` | Close unused login pages |
+| `BROWSER_HEADLESS` | `true` | `false` to watch the browser |
+| `PLAYWRIGHT_CHANNEL` | auto | `chrome`, `msedge`, or bundled |
+
+## Commands
 
 ```bash
-npm run dev
-npx tsc --noEmit
+npm run dev          # start the local API
+npx tsc --noEmit     # typecheck
 ```
 
-Cloudflare Worker:
+Cloudflare Worker (login path not migrated yet):
 
 ```bash
 cd cloudflare
@@ -161,4 +151,4 @@ npm run typecheck
 npm run dev
 ```
 
-Do not commit output or temporary files that contain personal portal data.
+Never commit `.sessions.json`, `output/`, or any file containing personal portal data.

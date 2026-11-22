@@ -1,3 +1,5 @@
 output/
 node_modules/
 credentials.local.json
+.sessions.json
+.sessions.json.tmp

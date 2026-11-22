@@ -114,6 +114,14 @@ export interface StoredPortalSession {
   dataSrc: string;
   loadTime: number;
   captchaImageBase64?: string;
+  /**
+   * Server-issued token that the portal requires on the login POST. It encodes
+   * the fingerprint nonce, a server secret, a timestamp and a signature, and is
+   * bound to the JSESSIONID that fetched the login page.
+   */
+  secureToken?: string;
+  /** Decoy CAPTCHA text embedded in the page for the portal's anti-phishing view. Not the real answer. */
+  captchaText?: string;
 }
 
 export class PortalAuthError extends Error {
@@ -795,6 +803,44 @@ export class DirectSrmScraper {
     return this.scrapeAuthenticatedSession(new CookieJar(cookies));
   }
 
+  /**
+   * Cheap authenticated request used to keep the portal session warm without
+   * pulling every report. Returns the (possibly rotated) cookies so callers can
+   * persist them.
+   */
+  static async pingAuthenticatedSession(
+    session: AuthenticatedPortalSession | [string, string][]
+  ): Promise<{ valid: boolean; cookies: [string, string][] }> {
+    const cookies = Array.isArray(session) ? session : session.cookies;
+    const jar = new CookieJar(cookies);
+
+    try {
+      const res = await fetchPortal(HRD_SYSTEM_URL, {
+        headers: {
+          Cookie: jar.getHeader(),
+          "User-Agent": USER_AGENT,
+          Referer: HOME_URL,
+        },
+        redirect: "manual",
+      }, "Session keep-alive");
+
+      jar.setFromHeader(res.headers.get("set-cookie"));
+      const location = res.headers.get("location") || "";
+      if (location.includes("youLogin.jsp")) {
+        return { valid: false, cookies: jar.getEntries() };
+      }
+
+      const html = await res.text().catch(() => "");
+      const valid =
+        !/loginManager\/youLogin\.jsp/i.test(html) &&
+        !/name=["'](?:password|captcha)["']/i.test(html);
+
+      return { valid, cookies: jar.getEntries() };
+    } catch {
+      return { valid: false, cookies: jar.getEntries() };
+    }
+  }
+
   static async fetchCaptchaSession(): Promise<StoredPortalSession> {
     const jar = new CookieJar();
     const loadTime = Date.now();
@@ -815,6 +861,8 @@ export class DirectSrmScraper {
     const fpNonce = html.match(/id="fpNonce"\s+value="([^"]+)"/)?.[1] || "";
     const dname = html.match(/id="?dname"?\s+value="([^"]+)"/)?.[1] || "";
     const dataSrc = html.match(/data-src="([^"]+)"/)?.[1] || "";
+    const secureToken = html.match(/name="secureToken"\s+value="([^"]+)"/)?.[1] || "";
+    const captchaText = html.match(/captchaText\s*=\s*'([^']+)'/)?.[1] || "";
 
     if (!dataSrc) {
       throw new Error("Captcha data-src not found on login page");
@@ -852,6 +900,8 @@ export class DirectSrmScraper {
       dataSrc,
       loadTime,
       captchaImageBase64,
+      secureToken,
+      captchaText,
     };
   }
 
@@ -907,6 +957,7 @@ export class DirectSrmScraper {
     formData.append("dname", session.dname);
     if (session.domainFieldName) formData.append(session.domainFieldName, domainValue);
     if (session.captchaFieldName) formData.append(session.captchaFieldName, captchaFieldValue);
+    if (session.secureToken) formData.append("secureToken", session.secureToken);
     formData.append("telemetryPayload", telemetryPayload);
 
     const loginRes = await fetchPortal(LOGIN_SERVLET_URL, {
