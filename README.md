@@ -33,7 +33,7 @@ Version **2.4.0**.
 - [Response Flags & Error Codes](#-response-flags--error-codes)
 - [Frontend Integration](#-frontend-integration)
 - [Configuration](#-configuration)
-- [Cloudflare Worker Status](#-cloudflare-worker-status)
+- [Cloudflare Worker](#-cloudflare-worker)
 - [Security](#-security)
 - [Troubleshooting](#-troubleshooting)
 
@@ -462,11 +462,35 @@ PORT=8787 BROWSER_HEADLESS=false KEEPALIVE_MS=300000 npx tsx src/fresh-attendanc
 
 ---
 
-## ☁️ Cloudflare Worker Status
+## ☁️ Cloudflare Worker
 
-`wrangler.jsonc` already declares a `BROWSER` binding and `@cloudflare/playwright` is installed, but **the Worker login path has not been migrated yet**. It still performs the old direct-HTTP login, which the portal now rejects.
+The Worker (`srm/cloudflare`) now uses the **same browser-driven login** as the local API, and exposes the exact routes the current frontend already calls — no frontend or Android changes are required:
 
-Until it is ported, deploy the **local API** behind a tunnel/reverse proxy, or port `src/browser-login.ts` into the `SrmSession` Durable Object using `@cloudflare/playwright` (`acquire` / `connect`).
+```
+GET  /api/captcha?sessionId=…
+POST /api/login            { netId, password, captcha, sessionId }
+GET  /api/attendance?sessionId=…
+GET  /api/marks?sessionId=…
+GET  /api/internal-marks?sessionId=…
+POST /api/logout           { sessionId }
+GET  /health
+```
+
+How it works:
+
+1. `GET /api/captcha` launches a Cloudflare Browser Rendering session (`launch(env.BROWSER, { keep_alive: 600_000 })`), opens the portal login page, reloads it, and screenshots `#secure_captcha`.
+2. The browser session ID is stored in the `SrmSession` Durable Object, so `POST /api/login` can `connect()` back to the same page even if the object was evicted.
+3. Login types the credentials with real mouse and keyboard events, submits, and captures the portal cookies.
+4. All report scraping then runs over plain HTTP — no browser involved.
+5. A Durable Object alarm pings the session every 10 minutes (`pingAuthenticatedSession`) so the CAPTCHA only has to be solved once.
+
+Requirements:
+
+- The `BROWSER` binding in `wrangler.jsonc` (already configured).
+- A Cloudflare plan that includes Browser Rendering.
+- Point the frontend at the deployed Worker by setting `STUDENT_PORTAL_BACKEND_URL` (repo secret) to its URL, e.g. `https://<worker>.<subdomain>.workers.dev`.
+
+> Browser Rendering has per-plan concurrency limits. Each active login page counts as one session, and pages are closed on logout or when the pool is evicted.
 
 ---
 

@@ -142,13 +142,13 @@ npm run dev          # start the local API
 npx tsc --noEmit     # typecheck
 ```
 
-Cloudflare Worker (login path not migrated yet):
+Cloudflare Worker (same routes, browser login via Browser Rendering):
 
 ```bash
 cd cloudflare
 npm install
 npm run typecheck
-npm run dev
+npm run dev      # needs the BROWSER binding in wrangler.jsonc
 ```
 
 Never commit `.sessions.json`, `output/`, or any file containing personal portal data.
