@@ -289,28 +289,36 @@ class BrowserLoginPool {
           page.locator("#btnLogin").click(),
         ]);
       }
-      await page.waitForTimeout(2_500);
+      // Let the post-back and any redirects settle before inspecting the page.
+      await page.waitForLoadState("networkidle", { timeout: 20_000 }).catch(() => {});
+      await page.waitForTimeout(1_500);
 
       const url = page.url();
-      const rejected = url.includes("LoginServlet") || url.includes("youLogin.jsp");
+      const stillOnLoginPage = /youLogin\.jsp|LoginServlet/i.test(url);
+      const portalMessage = await this.readError(page).catch(() => "");
 
-      if (rejected) {
-        const portalMessage = await this.readError(page).catch(() => "");
-        // The caller reloads the page for the retry (see handleLogin), which
-        // also clears the rejected credentials from the form.
+      const cookies = await context.cookies();
+      const entries: [string, string][] = cookies.map((cookie: any) => [cookie.name, cookie.value]);
+      await this.closeSession(sessionId);
+
+      // The URL alone is unreliable: a successful POST can still be observed on
+      // LoginServlet while the redirect is in flight. Ask the portal whether the
+      // cookies it handed out actually work.
+      const ping = await DirectSrmScraper.pingAuthenticatedSession(entries);
+      if (!ping.valid) {
         // The portal answers "Invalid credentials" for a wrong CAPTCHA too, so
         // both cases surface as a retryable login failure.
         throw new PortalAuthError(
-          portalMessage || "The portal rejected the login attempt.",
+          portalMessage ||
+            (stillOnLoginPage
+              ? "The portal rejected the login attempt."
+              : "The portal did not accept the session."),
           "LOGIN_FAILED",
           true
         );
       }
 
-      const cookies = await context.cookies();
-      const entries: [string, string][] = cookies.map((cookie: any) => [cookie.name, cookie.value]);
-      await this.closeSession(sessionId);
-      return entries;
+      return ping.cookies;
     } catch (error) {
       if (error instanceof PortalAuthError) throw error;
       await this.closeSession(sessionId).catch(() => {});
