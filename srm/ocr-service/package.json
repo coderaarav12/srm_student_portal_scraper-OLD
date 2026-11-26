@@ -1,0 +1,23 @@
+{
+  "name": "srm-captcha-ocr",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Standalone ONNX CAPTCHA OCR microservice for the SRM student portal",
+  "type": "module",
+  "main": "src/server.mjs",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "fetch:model": "node scripts/fetch-model.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "onnxruntime-node": "^1.23.0",
+    "sharp": "^0.34.4"
+  },
+  "allowScripts": {
+    "onnxruntime-node@1.31.1": true,
+    "sharp@0.34.5": true
+  }
+}

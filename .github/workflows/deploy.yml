@@ -27,6 +27,24 @@ jobs:
       - name: Typecheck
         run: npx tsc --noEmit
 
+      # The OCR shared secret must never appear in the repo (git history is
+      # forever, even in private repos). Store it as a GitHub Actions secret
+      # named OCR_API_KEY and this pushes it to Cloudflare on every deploy.
+      # If the secret is absent the step skips and Cloudflare keeps whatever
+      # is already configured, so deploys never wipe it.
+      - name: Sync OCR_API_KEY to Cloudflare
+        run: |
+          if [ -z "$OCR_API_KEY" ]; then
+            echo "OCR_API_KEY not set in GitHub secrets - skipping (existing Cloudflare secret preserved)"
+            exit 0
+          fi
+          printf '%s' "$OCR_API_KEY" | npx wrangler secret put OCR_API_KEY
+          echo "OCR_API_KEY synced to Cloudflare"
+        env:
+          OCR_API_KEY: ${{ secrets.OCR_API_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+
       - name: Deploy to Cloudflare Workers
         run: npx wrangler deploy
         env:

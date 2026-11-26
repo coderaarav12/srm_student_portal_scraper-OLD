@@ -1,4 +1,5 @@
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
+import { DirectSrmScraper } from "../cloudflare/src/scraper.js";
 
 const LOGIN_URL = "https://sp.srmist.edu.in/srmiststudentportal/students/loginManager/youLogin.jsp";
 
@@ -221,29 +222,39 @@ export class BrowserLoginManager {
           page.locator("#btnLogin").click(),
         ]);
       }
-      await page.waitForTimeout(2_500);
+      // Let the post-back and any redirects settle before inspecting the page.
+      await page.waitForLoadState("networkidle", { timeout: 20_000 }).catch(() => {});
+      await page.waitForTimeout(1_500);
 
       const url = page.url();
-      const rejected = url.includes("LoginServlet") || url.includes("youLogin.jsp");
+      const stillOnLoginPage = /youLogin\.jsp|LoginServlet/i.test(url);
+      const portalMessage = await this.readError(page).catch(() => "");
 
-      if (rejected) {
-        const portalMessage = await this.readError(page);
+      const cookies = await context.cookies();
+      const entries: [string, string][] = cookies.map((cookie) => [cookie.name, cookie.value]);
+
+      // The URL alone is unreliable: a successful POST can still be observed on
+      // LoginServlet while the redirect is in flight. Ask the portal whether the
+      // cookies it issued actually work.
+      const ping = await DirectSrmScraper.pingAuthenticatedSession(entries);
+      if (!ping.valid) {
         // The portal answers "Invalid credentials" for a wrong CAPTCHA too, so
         // treat both as a retryable login failure with a fresh CAPTCHA.
         await this.openLoginPage(page).catch(() => {});
         const captchaImageBase64 = await this.captureCaptcha(page).catch(() => undefined);
         entry.lastUsedAt = Date.now();
         throw new BrowserLoginError(
-          portalMessage || "The portal rejected the login attempt.",
+          portalMessage ||
+            (stillOnLoginPage
+              ? "The portal rejected the login attempt."
+              : "The portal did not accept the session."),
           "LOGIN_FAILED",
           captchaImageBase64
         );
       }
 
-      const cookies = await context.cookies();
-      const entries: [string, string][] = cookies.map((cookie) => [cookie.name, cookie.value]);
       await this.close(sessionId);
-      return { cookies: entries, finalUrl: url };
+      return { cookies: ping.cookies, finalUrl: url };
     } catch (error) {
       if (error instanceof BrowserLoginError) throw error;
       await this.close(sessionId).catch(() => {});

@@ -1,0 +1,4 @@
+node_modules/
+models/*.onnx
+.env
+npm-debug.log*

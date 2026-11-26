@@ -20,5 +20,16 @@
       "tag": "v1",
       "new_sqlite_classes": ["SrmSession"]
     }
-  ]
+  ],
+  // OCR service for automatic CAPTCHA solving. Set OCR_URL to the public base
+  // URL of the standalone OCR service (https://...). Leave it empty to keep the
+  // human CAPTCHA flow.
+  //
+  // The shared secret is NOT stored here — commit it as a GitHub Actions secret
+  // (Settings -> Secrets and variables -> Actions -> OCR_API_KEY) and the deploy
+  // workflow pushes it to Cloudflare, or run `npx wrangler secret put OCR_API_KEY`.
+  "vars": {
+    "OCR_URL": "https://edutechsrmsolvercaptcha.goelaarav.dpdns.org",
+    "OCR_MAX_ATTEMPTS": "3"
+  }
 }

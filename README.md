@@ -494,6 +494,62 @@ Requirements:
 
 ---
 
+## 🤖 Automatic CAPTCHA solving (OCR)
+
+The 95 MB ONNX model cannot fit in a Worker bundle, so solving runs in a
+**separate Node service** that the Worker calls over HTTPS. Source lives in
+[`srm/ocr-service`](srm/ocr-service/README.md).
+
+| | |
+|---|---|
+| Model | `captcha.onnx`, 95,401,304 bytes, CRNN, input `1×3×32×128` |
+| Accuracy on real SRM CAPTCHAs | 5/6 exact in spot checks; retries cover misses |
+| End-to-end | first-attempt login verified (`cLs8A5` → `HRDSystem.jsp`, `ping.valid=true`) |
+
+### 1. Deploy the service
+
+**Setup guide:** [`srm/ocr-service/SETUP-PROMPT.md`](srm/ocr-service/SETUP-PROMPT.md) — a
+self-contained prompt you can hand straight to an AI on your own server. It
+covers install, model download, systemd/Docker, TLS, firewall and acceptance
+tests. It asks back for a public base URL and an API key.
+
+### 2. Point the Worker at it
+
+```bash
+cd srm/cloudflare
+# set vars.OCR_URL in wrangler.jsonc, e.g. "https://ocr.example.com"
+npx wrangler secret put OCR_API_KEY    # paste the key the server reports
+npx wrangler deploy
+```
+
+`OCR_API_KEY` must be a **secret**, never a plain `vars` entry.
+
+### What changes once it is wired
+
+- `GET /api/captcha` → **unchanged behaviour**: it screenshots the CAPTCHA and stores the image in the Durable Object. **No OCR call is made here.**
+- `POST /api/login` → **this is the only place OCR runs**, because that is when the credentials are actually submitted:
+  1. The stored image is sent to the OCR service. If it answers, that answer is used — the typed CAPTCHA is ignored, because both describe the same image and the service reads it more reliably.
+  2. If the service is unreachable or `OCR_URL` is empty, whatever the client typed is used instead (1 attempt, unchanged from today).
+  3. If the portal rejects an OCR answer, the Worker reloads the login page, re-solves the new image, and retries up to `OCR_MAX_ATTEMPTS` (default 3, max 5).
+  4. Failures return a fresh `captchaImage` **and** `captchaText`, so the client can retry.
+- So the OCR service is **never called until somebody tries to log in**, and a misconfigured deploy degrades to the current human CAPTCHA rather than breaking login.
+
+### Environment
+
+| Variable | Where | Default | Purpose |
+|---|---|---|---|
+| `OCR_URL` | `wrangler.jsonc` `vars` | `""` | Public base URL of the OCR service; empty disables OCR |
+| `OCR_API_KEY` | `wrangler secret` | — | Bearer token sent to the OCR service |
+| `OCR_MAX_ATTEMPTS` | `wrangler.jsonc` `vars` | `"3"` | Automatic retries per login (capped at 5) |
+
+> **UX note:** the backend now ignores a typed CAPTCHA whenever OCR is
+> reachable, so what you type no longer matters — any non-empty value satisfies
+> the frontend's required-field check. For a genuinely zero-touch login the
+> frontend would still have to drop that required check (a small client change);
+> everything else is already automatic.
+
+---
+
 ## 🔒 Security
 
 - **No stored passwords**: credentials exist only for the duration of the browser login.
