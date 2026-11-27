@@ -5,7 +5,7 @@
 [![Playwright](https://img.shields.io/badge/Playwright-1.55+-green.svg)](https://playwright.dev/)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-orange.svg)](https://workers.cloudflare.com/)
 
-A scraping engine and HTTP API for the **SRMIST Student Portal** (`sp.srmist.edu.in`). It extracts live attendance, multi-semester grades, SGPA/CGPA history, credit breakdowns and component-wise internal marks.
+A scraping engine and HTTP API for the **SRMIST Student Portal** (`sp.srmist.edu.in`). It extracts attendance, multi-semester grades, SGPA/CGPA history, component-wise internal marks, and end-semester exam timetables.
 
 **Hybrid design:** login and report extraction run over **direct HTTP**. The Worker captures the portal's WAF cookie, server-issued `secureToken`, guard tokens and CAPTCHA, then submits the matching telemetry payload. A separate OCR service solves CAPTCHA images and retries fresh images after rejected guesses.
 
@@ -27,9 +27,10 @@ Version **2.4.0**.
   - [3. Attendance](#3-attendance)
   - [4. Grades & CGPA](#4-grades--cgpa)
   - [5. Internal Marks](#5-internal-marks)
-  - [6. Session Status](#6-session-status)
-  - [7. Logout](#7-logout)
-  - [8. Health Check](#8-health-check)
+  - [6. Exam Timetable](#6-exam-timetable)
+  - [7. Session Status](#7-session-status)
+  - [8. Logout](#8-logout)
+  - [9. Health Check](#9-health-check)
 - [Response Flags & Error Codes](#-response-flags--error-codes)
 - [Frontend Integration](#-frontend-integration)
 - [Configuration](#-configuration)
@@ -42,7 +43,7 @@ Version **2.4.0**.
 ## ✨ Features
 
 - **⚡ Direct-HTTP login**: captures the portal's WAF cookie, `secureToken`, guard tokens and submits the required telemetry without a browser runtime.
-- **⚡ Direct-HTTP scraping**: attendance, grades, CGPA and internal marks are fetched with plain HTTP requests using the login cookies.
+- **⚡ Direct-HTTP scraping**: attendance, grades, CGPA, internal marks and exam timetables are fetched with plain HTTP requests using the login cookies.
 - **♻️ Solve the CAPTCHA once**: the authenticated session is stored on disk and reused across restarts.
 - **🤖 Automatic CAPTCHA solving**: a separate ONNX OCR service reads the CAPTCHA when you submit the login form, so the user rarely has to type it. Falls back to the human CAPTCHA if the service is down.
 - **🔁 Automatic retries**: a wrong OCR guess fetches a fresh CAPTCHA, re-solves and retries (up to `OCR_MAX_ATTEMPTS`, capped at 5) before returning a retryable response.
@@ -51,6 +52,7 @@ Version **2.4.0**.
   - Attendance: conducted, attended and percentage per subject.
   - Grades: course code, title, credits, letter grade, SGPA per semester, CGPA and credit totals.
   - Internal marks: total score plus per-component breakdown (CT1, CT2, assignments, entered-on dates).
+  - Exam timetable: every subject row, date/session, room, floor, venue and seat when allocated. A blank date/session is retained as no end-sem exam; a published date without room/seat is marked as awaiting allocation.
 - **🧭 Explicit expiration handling**: `401` + `SESSION_EXPIRED` when the portal finally invalidates the session.
 - **🔌 Drop-in API**: same endpoints and JSON shapes as previous versions, plus an optional session-status endpoint.
 
@@ -90,7 +92,7 @@ flowchart TD
     API -->|Submit credentials, CAPTCHA and telemetry| Portal
     Portal -->|302 → HRDSystem.jsp + JSESSIONID| API
     API -->|Store cookies, scrape over HTTP| Portal
-    API -->|Attendance, marks, internal marks| Client
+    API -->|Attendance, marks, internal marks, exam timetable| Client
 
     Client -->|3. GET /api/attendance etc.| API
     API -->|Reuse stored cookies, direct HTTP| Portal
@@ -369,7 +371,39 @@ Returns `internalMarks` (with `components`) and `unifiedSubjects`, which merges 
 
 ---
 
-### 6. Session Status
+### 6. Exam Timetable
+
+- **Method**: `GET`
+- **Endpoint**: `/exam-timetable?sessionId=<sessionId>` (also `/api/exam-timetable`)
+
+Returns one row for each subject shown in the portal timetable. `scheduled` is false when the portal's date/session cell is blank; when an exam is scheduled but no hall or seat is published yet, those allocation fields remain empty.
+
+```json
+{
+  "success": true,
+  "examTimetable": [
+    {
+      "semester": "III",
+      "code": "21CSC202J",
+      "name": "OPERATING SYSTEMS",
+      "monthYear": "November -2026",
+      "dateSession": "30-NOV-2026 AN (02:00-05:00)",
+      "examDate": "2026-11-30",
+      "hall": "LH817 EIGHTH FLOOR Tech Park 2",
+      "room": "LH817",
+      "floor": "Eighth Floor",
+      "venue": "Tech Park 2",
+      "seat": "5",
+      "scheduled": true
+    }
+  ],
+  "cached": false
+}
+```
+
+---
+
+### 7. Session Status
 
 - **Method**: `GET`
 - **Endpoint**: `/session?sessionId=<sessionId>`
@@ -388,7 +422,7 @@ Optional convenience endpoint: lets a frontend skip the login screen on app star
 
 ---
 
-### 7. Logout
+### 8. Logout
 
 - **Method**: `POST`
 - **Endpoint**: `/logout` or `/api/logout`
@@ -401,7 +435,7 @@ Deletes the stored cookies, cached data and any open browser page.
 
 ---
 
-### 8. Health Check
+### 9. Health Check
 
 - **Method**: `GET`
 - **Endpoint**: `/health`

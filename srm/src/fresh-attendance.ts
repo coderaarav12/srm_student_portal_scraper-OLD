@@ -258,6 +258,8 @@ const server = http.createServer(async (req, res) => {
         marksOutput: result.marksOutput,
         internalMarks: result.internalMarks,
         internalMarksOutput: result.internalMarksOutput,
+        examTimetable: result.examTimetable,
+        examTimetableOutput: result.examTimetableOutput,
         unifiedSubjects: result.unifiedSubjects,
       }, 200, { "Set-Cookie": sessionCookie(sessionId) });
     } catch (error) {
@@ -316,6 +318,8 @@ const server = http.createServer(async (req, res) => {
       internalMarksOutput: data.internalMarksOutput,
       unifiedSubjects: data.unifiedSubjects,
     }),
+    "/exam-timetable": (data) => ({ examTimetable: data.examTimetable, examTimetableOutput: data.examTimetableOutput }),
+    "/api/exam-timetable": (data) => ({ examTimetable: data.examTimetable, examTimetableOutput: data.examTimetableOutput }),
   };
 
   const dataRoute = dataRoutes[url.pathname];

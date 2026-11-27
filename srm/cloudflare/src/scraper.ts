@@ -9,6 +9,7 @@ export const ATTENDANCE_URL = `${PORTAL_ORIGIN}/srmiststudentportal/students/rep
 export const MARKS_CREDITS_URL = `${PORTAL_ORIGIN}/srmiststudentportal/students/report/studentMarksCredits.jsp`;
 export const INTERNAL_MARKS_URL = `${PORTAL_ORIGIN}/srmiststudentportal/students/report/studentInternalMarkDetails.jsp`;
 export const INTERNAL_MARKS_INNER_URL = `${PORTAL_ORIGIN}/srmiststudentportal/students/report/studentInternalMarkDetailsInner.jsp`;
+export const EXAM_TIMETABLE_URL = `${PORTAL_ORIGIN}/srmiststudentportal/students/transaction/StudentExamTimeTable.jsp`;
 
 export const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
@@ -71,6 +72,21 @@ export type MarksReport = {
   semesters: SemesterGradeSummary[];
 };
 
+export type ExamTimetableRow = {
+  semester: string;
+  code: string;
+  name: string;
+  monthYear?: string;
+  dateSession: string;
+  examDate?: string;
+  hall: string;
+  room?: string;
+  floor?: string;
+  venue?: string;
+  seat: string;
+  scheduled: boolean;
+};
+
 export type UnifiedSubjectRecord = {
   code: string;
   name: string;
@@ -99,6 +115,8 @@ export type StudentPortalData = {
   marksOutput: string;
   internalMarks: InternalMarkRow[];
   internalMarksOutput: string;
+  examTimetable: ExamTimetableRow[];
+  examTimetableOutput: string;
   unifiedSubjects: UnifiedSubjectRecord[];
   sessionEntries: [string, string][];
 };
@@ -640,6 +658,82 @@ export function normalizeInternalMarksOutput(internalMarks: InternalMarkRow[]): 
   return `=== INTERNAL MARK DETAILS ===\n${lines.join("\n")}\nTotal Subjects: ${internalMarks.length}`;
 }
 
+function extractCellLines($: any, cell: any): string[] {
+  const html = $(cell).html() || "";
+  const withLineBreaks = html
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:div|p|li|span|section|article|address)>/gi, "\n")
+    .replace(/<(?:div|p|li|span|section|article|address)\b[^>]*>/gi, "\n");
+  return loadHtml(`<div>${withLineBreaks}</div>`)
+    .text()
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+}
+
+export function parseExamTimetable(html: string): ExamTimetableRow[] {
+  const $ = loadHtml(html);
+  const rows: ExamTimetableRow[] = [];
+  let monthYear = "";
+  $("tr").each((_index, element) => {
+    const cells = $(element).children("td, th");
+    const values = cells.map((_cellIndex, cell) => $(cell).text().replace(/\s+/g, " ").trim()).get();
+    if (!values.length) return;
+    const joined = values.join(" ");
+    if (/^(?:[A-Z][a-z]+\s*[-–,]?\s*20\d{2})$/i.test(joined)) {
+      monthYear = joined;
+      return;
+    }
+    if (/subject\s*code/i.test(joined) && /date\s*&\s*session/i.test(joined)) return;
+    if (values.length < 3 || !/\b\d{2}[A-Z]{3}\d{3}[A-Z]?\b/i.test(values.join(" "))) return;
+
+    const codeIndex = values.findIndex((value) => /^[A-Z0-9]{7,12}$/i.test(value) && /\d/.test(value));
+    if (codeIndex < 0) return;
+    const code = values[codeIndex];
+    const semester = values.slice(0, codeIndex).filter(Boolean).join(" ");
+    const name = values[codeIndex + 1] || "";
+    const dateSession = values[codeIndex + 2] || "";
+    const hall = values[codeIndex + 3] || "";
+    const hallLines = extractCellLines($, cells[codeIndex + 3]);
+    const roomIndex = hallLines.findIndex((line) => /^LH\s*-?\s*\d+[A-Z]?$/i.test(line));
+    const room = (roomIndex >= 0 ? hallLines[roomIndex] : hall.match(/LH\s*-?\s*\d+/i)?.[0] || "")
+      .replace(/\s+/g, "")
+      .toUpperCase();
+    const floorLevel = /^(GROUND|FIRST|SECOND|THIRD|FOURTH|FIFTH|SIXTH|SEVENTH|EIGHTH|NINTH|TENTH|\d{1,2}(?:ST|ND|RD|TH))(?:\s+FLOOR)?$/i;
+    let floorLineIndexes: number[] = [];
+    let floorText = "";
+    for (let lineIndex = 0; lineIndex < hallLines.length; lineIndex += 1) {
+      const combined = `${hallLines[lineIndex]} ${hallLines[lineIndex + 1] || ""}`.trim();
+      const single = hallLines[lineIndex];
+      if (floorLevel.test(single) || floorLevel.test(combined)) {
+        floorText = floorLevel.exec(single)?.[1] || floorLevel.exec(combined)?.[1] || "";
+        floorLineIndexes = floorLevel.test(single) ? [lineIndex] : [lineIndex, lineIndex + 1];
+        break;
+      }
+    }
+    const floor = floorText ? `${floorText.toLowerCase().replace(/\b\w/g, (letter) => letter.toUpperCase())} Floor` : "";
+    const venue = hallLines
+      .filter((_line, lineIndex) => lineIndex !== roomIndex && !floorLineIndexes.includes(lineIndex))
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const seat = values[codeIndex + 4] || "";
+    const scheduled = Boolean(dateSession && !/^(?:-\s*-|--|—|-)$/.test(dateSession));
+    const dateMatch = dateSession.match(/\b(\d{1,2})-([A-Z]{3})-(20\d{2})\b/i);
+    const monthNumber = dateMatch ? new Date(`${dateMatch[2]} 1, 2000`).getMonth() + 1 : 0;
+    const examDate = dateMatch && monthNumber
+      ? `${dateMatch[3]}-${String(monthNumber).padStart(2, "0")}-${String(Number(dateMatch[1])).padStart(2, "0")}`
+      : undefined;
+    rows.push({ semester, code, name, monthYear, dateSession: scheduled ? dateSession : "", examDate, hall, room, floor, venue, seat, scheduled });
+  });
+  return rows;
+}
+
+export function normalizeExamTimetableOutput(rows: ExamTimetableRow[]): string {
+  if (!rows.length) return "=== EXAM TIMETABLE ===\nNo exam timetable rows were returned by the portal.";
+  return `=== EXAM TIMETABLE ===\n${rows.map((row) => `${row.code} | ${row.name} | ${row.dateSession || "No end-sem exam scheduled"}${row.hall ? ` | Hall: ${row.hall}` : ""}${row.seat ? ` | Seat: ${row.seat}` : ""}`).join("\n")}\nTotal subjects: ${rows.length}`;
+}
+
 export class DirectSrmScraper {
   private static async scrapeAuthenticatedSession(jar: CookieJar): Promise<StudentPortalData> {
     const hrdRes = await fetchPortal(HRD_SYSTEM_URL, {
@@ -736,10 +830,32 @@ export class DirectSrmScraper {
       return res.text();
     });
 
-    const [attHtml, marksHtml, internalHtml] = await Promise.all([
+    const examTimetablePromise = fetchPortal(EXAM_TIMETABLE_URL, {
+      method: "POST",
+      headers: {
+        Cookie: jar.getHeader(),
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": USER_AGENT,
+        Referer: HRD_SYSTEM_URL,
+      },
+      body: new URLSearchParams({
+        ...hiddenFields,
+        iden: "126",
+        filter: "",
+        hdnFormDetails: hiddenFields.hdnFormDetails || "1",
+        csrfPreventionSalt: hiddenFields.csrfPreventionSalt || "",
+      }).toString(),
+      redirect: "manual",
+    }, "Exam timetable report").then(async (res) => {
+      jar.setFromHeader(res.headers.get("set-cookie"));
+      return res.text();
+    });
+
+    const [attHtml, marksHtml, internalHtml, examHtml] = await Promise.all([
       attPromise,
       marksPromise,
       internalMarksPromise,
+      examTimetablePromise,
     ]);
 
     const attendance = parseAttendanceTable(attHtml);
@@ -749,6 +865,7 @@ export class DirectSrmScraper {
       parseInternalMarksTable(internalHtml),
       hiddenFields
     );
+    const examTimetable = parseExamTimetable(examHtml);
 
     const unifiedMap = new Map<string, UnifiedSubjectRecord>();
 
@@ -790,6 +907,7 @@ export class DirectSrmScraper {
     const attendanceOutput = normalizeAttendanceOutput(attendance, ATTENDANCE_URL);
     const marksOutput = normalizeMarksOutput(marks);
     const internalMarksOutput = normalizeInternalMarksOutput(internalMarks);
+    const examTimetableOutput = normalizeExamTimetableOutput(examTimetable);
 
     return {
       attendance,
@@ -798,6 +916,8 @@ export class DirectSrmScraper {
       marksOutput,
       internalMarks,
       internalMarksOutput,
+      examTimetable,
+      examTimetableOutput,
       unifiedSubjects: Array.from(unifiedMap.values()),
       sessionEntries: jar.getEntries(),
     };

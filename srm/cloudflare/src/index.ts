@@ -39,6 +39,8 @@ export interface CacheEntry {
   attendanceOutput: string;
   marksOutput?: string;
   internalMarksOutput?: string;
+  examTimetable?: import("./scraper.js").ExamTimetableRow[];
+  examTimetableOutput?: string;
 }
 
 function corsHeaders(origin: string | null): Record<string, string> {
@@ -158,6 +160,9 @@ export class SrmSession extends DurableObject<Env> {
 
       if (request.method === "GET" && (url.pathname === "/internal-marks" || url.pathname === "/api/internal-marks")) {
         return this.handleInternalMarks(request);
+      }
+      if (request.method === "GET" && (url.pathname === "/exam-timetable" || url.pathname === "/api/exam-timetable")) {
+        return this.handleExamTimetable(request);
       }
 
       if (request.method === "POST" && (url.pathname === "/logout" || url.pathname === "/api/logout")) {
@@ -315,6 +320,8 @@ export class SrmSession extends DurableObject<Env> {
           attendanceOutput: result.attendanceOutput,
           marksOutput: result.marksOutput,
           internalMarksOutput: result.internalMarksOutput,
+          examTimetable: result.examTimetable,
+          examTimetableOutput: result.examTimetableOutput,
         };
 
         await this.ctx.storage.put(`portaldata:${sessionId}`, JSON.stringify(cacheEntry));
@@ -333,6 +340,8 @@ export class SrmSession extends DurableObject<Env> {
           marksOutput: result.marksOutput,
           internalMarks: result.internalMarks,
           internalMarksOutput: result.internalMarksOutput,
+          examTimetable: result.examTimetable,
+          examTimetableOutput: result.examTimetableOutput,
           unifiedSubjects: result.unifiedSubjects,
         }, 200, { ...headers, "set-cookie": sessionCookie(sessionId) });
       } catch (loginErr) {
@@ -499,6 +508,17 @@ export class SrmSession extends DurableObject<Env> {
     return jsonResponse({ success: false, error: "No active session found. Please log in again.", errorCode: "SESSION_NOT_FOUND", sessionExpired: true }, 401, headers);
   }
 
+  private async handleExamTimetable(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const sessionId = url.searchParams.get("sessionId") || cookieSessionId(request);
+    const headers = corsHeaders(request.headers.get("origin"));
+    if (!sessionId) return jsonResponse({ success: false, error: "sessionId parameter is required" }, 400, headers);
+    const cached = await this.getPortalData(sessionId);
+    if (cached?.state === "active") return jsonResponse({ success: true, examTimetable: cached.entry.examTimetable || [], examTimetableOutput: cached.entry.examTimetableOutput || "", cached: !cached.refreshed }, 200, headers);
+    if (cached?.state === "expired") return jsonResponse({ success: false, error: "Portal session expired. Please log in again.", errorCode: "SESSION_EXPIRED", sessionExpired: true, staleDataAvailable: true, examTimetable: cached.entry.examTimetable || [], examTimetableOutput: cached.entry.examTimetableOutput || "" }, 401, { ...headers, "set-cookie": expiredSessionCookie() });
+    return jsonResponse({ success: false, error: "No active session found. Please log in again.", errorCode: "SESSION_NOT_FOUND", sessionExpired: true }, 401, headers);
+  }
+
   private async handleLogout(request: Request): Promise<Response> {
     const body = await request.json().catch(() => ({})) as Record<string, unknown>;
     const sessionId = cleanText(String(body.sessionId || cookieSessionId(request) || ""));
@@ -539,6 +559,8 @@ export class SrmSession extends DurableObject<Env> {
         attendanceOutput: refreshed.attendanceOutput,
         marksOutput: refreshed.marksOutput,
         internalMarksOutput: refreshed.internalMarksOutput,
+          examTimetable: refreshed.examTimetable,
+          examTimetableOutput: refreshed.examTimetableOutput,
       };
       await this.ctx.storage.put(`portaldata:${sessionId}`, JSON.stringify(refreshedEntry));
       return { state: "active", entry: refreshedEntry, refreshed: true };
@@ -660,6 +682,15 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (request.method === "GET" && url.pathname === "/api/internal-marks") {
+    const sessionId = url.searchParams.get("sessionId") || cookieSessionId(request);
+    if (!sessionId) return jsonResponse({ success: false, error: "sessionId required" }, 400, headers);
+    const targetUrl = new URL(request.url);
+    targetUrl.searchParams.set("sessionId", sessionId);
+    const stub = env.SRM_SESSION.get(env.SRM_SESSION.idFromName(sessionId));
+    return stub.fetch(new Request(targetUrl.toString(), { method: "GET", headers: request.headers }));
+  }
+
+  if (request.method === "GET" && url.pathname === "/api/exam-timetable") {
     const sessionId = url.searchParams.get("sessionId") || cookieSessionId(request);
     if (!sessionId) return jsonResponse({ success: false, error: "sessionId required" }, 400, headers);
     const targetUrl = new URL(request.url);
