@@ -14,6 +14,24 @@ const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:3000";
 const KEEPALIVE_MS = Number(process.env.KEEPALIVE_MS || 10 * 60 * 1000);
 const STORE_PATH = process.env.SESSION_STORE || path.resolve(".sessions.json");
 const VERSION = "2.4.0";
+const OCR_URL = (process.env.OCR_URL || "http://127.0.0.1:8790").replace(/\/+$/, "");
+const OCR_API_KEY = process.env.OCR_API_KEY || "";
+const OCR_MAX_ATTEMPTS = Math.min(10, Math.max(1, Number(process.env.OCR_MAX_ATTEMPTS || 5)));
+
+async function solveCaptcha(image: string): Promise<string | null> {
+  try {
+    const response = await fetch(`${OCR_URL}/ocr`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(OCR_API_KEY ? { authorization: `Bearer ${OCR_API_KEY}` } : {}) },
+      body: JSON.stringify({ image }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) return null;
+    const data = await response.json() as { success?: boolean; text?: string };
+    const text = cleanText(data.text || "");
+    return data.success === false || !text ? null : text;
+  } catch { return null; }
+}
 
 type SessionRecord = {
   cookies: [string, string][];
@@ -199,27 +217,27 @@ const server = http.createServer(async (req, res) => {
       const payload = JSON.parse((await readBody(req)) || "{}");
       const netId = cleanText(String(payload.netId || ""));
       const password = String(payload.password || "");
-      const captcha = cleanText(String(payload.captcha || ""));
+      let captcha = cleanText(String(payload.captcha || ""));
       sessionId = String(payload.sessionId || sessionId);
 
       if (!netId || !password) {
         return sendJson(res, { success: false, error: "netId and password required" }, 400);
       }
 
-      if (!captcha) {
-        const fresh = await loginManager.refreshCaptcha(sessionId).catch(() => null);
-        return sendJson(res, {
-          success: false,
-          error: "Captcha required",
-          errorCode: "CAPTCHA_REQUIRED",
-          requiresCaptcha: true,
-          sessionId,
-          captchaImage: fresh?.captchaImageBase64,
-          captchaDataUrl: fresh ? `data:image/png;base64,${fresh.captchaImageBase64}` : undefined,
-        }, 400, { "Set-Cookie": sessionCookie(sessionId) });
+      let image = (await loginManager.refreshCaptcha(sessionId).catch(() => null))?.captchaImageBase64;
+      if (image) captcha = await solveCaptcha(image) || captcha;
+      let cookies: [string, string][] | undefined;
+      for (let attempt = 1; attempt <= OCR_MAX_ATTEMPTS; attempt++) {
+        try { cookies = (await loginManager.submit(sessionId, netId, password, captcha)).cookies; break; }
+        catch (error) {
+          if (!(error instanceof BrowserLoginError) || error.code !== "LOGIN_FAILED" || !/captcha/i.test(error.message) || attempt >= OCR_MAX_ATTEMPTS) throw error;
+          image = error.captchaImageBase64;
+          if (!image) throw error;
+          captcha = (await solveCaptcha(image)) || "";
+          if (!captcha) throw error;
+        }
       }
-
-      const { cookies } = await loginManager.submit(sessionId, netId, password, captcha);
+      if (!cookies) throw new Error("Login retry limit reached");
       const result = await DirectSrmScraper.scrapeWithAuthenticatedSession(cookies);
 
       sessions.set(sessionId, {

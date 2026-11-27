@@ -6,9 +6,9 @@ The portal now blocks plain HTTP logins (WAF cookie, `secureToken`, interaction
 telemetry), so login runs in a real Chromium session. After login, the portal
 cookies are stored server-side and every report is fetched over plain HTTP.
 
-Users solve the CAPTCHA **once**. The session is persisted to `.sessions.json`
-and kept warm by a periodic keep-alive request, so it survives restarts until
-SRM invalidates it.
+The local API can solve CAPTCHA images through the OCR service and retry fresh
+images after an invalid CAPTCHA. The authenticated session is persisted to
+`.sessions.json` and kept warm by a periodic keep-alive request.
 
 See the [root README](../README.md) for the full documentation.
 
@@ -18,6 +18,10 @@ See the [root README](../README.md) for the full documentation.
 npm install
 npx tsx src/fresh-attendance.ts
 ```
+
+In another terminal, start local OCR (`cd ocr-service`, `npm install`,
+`npm run fetch:model`, `npm start`). The API calls `http://127.0.0.1:8790` by
+default. Configure `OCR_URL`, `OCR_API_KEY`, and `OCR_MAX_ATTEMPTS` as needed.
 
 Runs on `http://127.0.0.1:8787`.
 
@@ -132,8 +136,9 @@ Any data in the response is last-known data for display only.
 | `KEEPALIVE_MS` | `600000` | Keep-alive interval |
 | `SESSION_STORE` | `./.sessions.json` | Cookie store path |
 | `LOGIN_IDLE_MS` | `300000` | Close unused login pages |
-| `BROWSER_HEADLESS` | `true` | `false` to watch the browser |
-| `PLAYWRIGHT_CHANNEL` | auto | `chrome`, `msedge`, or bundled |
+| `OCR_URL` | `http://127.0.0.1:8790` | OCR service base URL |
+| `OCR_API_KEY` | empty | Optional OCR service bearer token |
+| `OCR_MAX_ATTEMPTS` | `5` | Login attempts (local API caps at 10) |
 
 ## Commands
 

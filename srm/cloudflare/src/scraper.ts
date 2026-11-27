@@ -12,6 +12,13 @@ export const INTERNAL_MARKS_INNER_URL = `${PORTAL_ORIGIN}/srmiststudentportal/st
 
 export const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
+/**
+ * Minimum time the login page must have been open before the form is posted.
+ * The portal rejects faster submissions (1.9 s fails, 2.1 s succeeds), so keep
+ * a small safety margin above the 2 s boundary.
+ */
+const MIN_LOGIN_PAGE_MS = 2_500;
+
 export type AttendanceRow = {
   code: string;
   name: string;
@@ -912,9 +919,23 @@ export class DirectSrmScraper {
     captcha: string
   ): Promise<StudentPortalData> {
     const jar = new CookieJar(session.cookies);
+
+    // The portal now rejects a login that arrives too soon after the page was
+    // served. Empirically the cutoff is 2 seconds on the page: 1.9 s fails,
+    // 2.1 s succeeds. Wait out the remainder so the telemetry and the
+    // obfuscated `cptoken` agree, the way a human filling the form would.
+    const elapsed = Date.now() - session.loadTime;
+    if (elapsed < MIN_LOGIN_PAGE_MS) {
+      await new Promise((resolve) => setTimeout(resolve, MIN_LOGIN_PAGE_MS - elapsed));
+    }
+
     const now = Date.now();
-    const timeElapsed = Math.max(2, Math.floor((now - session.loadTime) / 1000));
-    const interactCount = 18;
+    const timeOnPageMs = now - session.loadTime;
+    const timeElapsed = Math.floor(timeOnPageMs / 1000);
+    const keystrokeCount = netId.length + pass.length + captcha.length;
+    const mouseClicks = 4;
+    const mouseMovements = 4;
+    const interactCount = keystrokeCount + mouseMovements * 6 + mouseClicks;
 
     const reversedHost = "sp.srmist.edu.in".split("").reverse().join("");
     const domainValue = btoa(reversedHost);
@@ -925,26 +946,29 @@ export class DirectSrmScraper {
       startTime: session.loadTime,
       currentDomain: "sp.srmist.edu.in",
       timezoneOffset: -330,
-      screenWidth: 1920,
-      screenHeight: 1080,
+      screenWidth: 1366,
+      screenHeight: 768,
       colorDepth: 24,
       devicePixelRatio: 1,
       platform: "Win32",
       userAgent: USER_AGENT,
-      language: "en-US",
-      hardwareConcurrency: 8,
-      deviceMemory: 8,
+      language: "en-IN",
+      hardwareConcurrency: 16,
+      deviceMemory: 16,
       touchSupport: false,
       webdriver: false,
-      mouseClicks: 4,
-      mouseMovements: 20,
-      keystrokeCount: 22,
-      typingSpeedMs: 380,
-      canvasHash: "6c9d2a",
+      mouseClicks,
+      mouseMovements,
+      keystrokeCount,
+      typingSpeedMs: Math.max(1_200, timeOnPageMs - 900),
+      canvasHash: "-2fdd14c5",
       submitTime: now,
-      timeOnPageMs: now - session.loadTime,
+      timeOnPageMs,
     };
-    const telemetryPayload = btoa(encodeURIComponent(JSON.stringify(telemetry)));
+    // The page's safeBase64Encode() base64-encodes the RAW JSON, not a
+    // percent-encoded string. Encoding the URI form made the payload
+    // unparseable server-side and tripped the bot check.
+    const telemetryPayload = bytesToBase64(new TextEncoder().encode(JSON.stringify(telemetry)));
 
     const formData = new URLSearchParams();
     formData.append("username", netId);
@@ -955,9 +979,9 @@ export class DirectSrmScraper {
     formData.append("fpPayload", "");
     formData.append("fpToken", "");
     formData.append("dname", session.dname);
+    if (session.secureToken) formData.append("secureToken", session.secureToken);
     if (session.domainFieldName) formData.append(session.domainFieldName, domainValue);
     if (session.captchaFieldName) formData.append(session.captchaFieldName, captchaFieldValue);
-    if (session.secureToken) formData.append("secureToken", session.secureToken);
     formData.append("telemetryPayload", telemetryPayload);
 
     const loginRes = await fetchPortal(LOGIN_SERVLET_URL, {

@@ -7,7 +7,7 @@
 
 A scraping engine and HTTP API for the **SRMIST Student Portal** (`sp.srmist.edu.in`). It extracts live attendance, multi-semester grades, SGPA/CGPA history, credit breakdowns and component-wise internal marks.
 
-**Hybrid design:** the portal's login endpoint is now protected by a WAF cookie, a server-issued `secureToken` and client-side interaction telemetry, so login runs in a **real browser**. Everything after login runs over **direct HTTP** with the resulting cookies — no browser overhead for data extraction.
+**Hybrid design:** login and report extraction run over **direct HTTP**. The Worker captures the portal's WAF cookie, server-issued `secureToken`, guard tokens and CAPTCHA, then submits the matching telemetry payload. A separate OCR service solves CAPTCHA images and retries fresh images after rejected guesses.
 
 Version **2.4.0**.
 
@@ -41,9 +41,11 @@ Version **2.4.0**.
 
 ## ✨ Features
 
-- **🧠 Browser-assisted login**: drives a real Chromium session through the portal's WAF, `secureToken` and telemetry checks.
+- **⚡ Direct-HTTP login**: captures the portal's WAF cookie, `secureToken`, guard tokens and submits the required telemetry without a browser runtime.
 - **⚡ Direct-HTTP scraping**: attendance, grades, CGPA and internal marks are fetched with plain HTTP requests using the login cookies.
 - **♻️ Solve the CAPTCHA once**: the authenticated session is stored on disk and reused across restarts.
+- **🤖 Automatic CAPTCHA solving**: a separate ONNX OCR service reads the CAPTCHA when you submit the login form, so the user rarely has to type it. Falls back to the human CAPTCHA if the service is down.
+- **🔁 Automatic retries**: a wrong OCR guess fetches a fresh CAPTCHA, re-solves and retries (up to `OCR_MAX_ATTEMPTS`, capped at 5) before returning a retryable response.
 - **💓 Keep-alive**: periodic lightweight authenticated requests stop the portal session from idling out.
 - **🎯 Full academic extraction**:
   - Attendance: conducted, attended and percentage per subject.
@@ -79,12 +81,13 @@ Consequences:
 ```mermaid
 flowchart TD
     Client([Frontend / Android]) -->|1. GET /api/captcha| API[Local API / Worker]
-    API -->|Launch browser, open + reload login page| Portal[sp.srmist.edu.in]
-    Portal -->|CAPTCHA screenshot| API
+    API -->|Fetch login page, tokens and CAPTCHA| Portal[sp.srmist.edu.in]
+    API -->|OCR image| OCR[OCR service]
+    OCR -->|CAPTCHA text| API
     API -->|captchaDataUrl + sessionId| Client
 
     Client -->|2. POST /api/login netId, password, captcha| API
-    API -->|Type + submit in browser| Portal
+    API -->|Submit credentials, CAPTCHA and telemetry| Portal
     Portal -->|302 → HRDSystem.jsp + JSESSIONID| API
     API -->|Store cookies, scrape over HTTP| Portal
     API -->|Attendance, marks, internal marks| Client
@@ -126,8 +129,8 @@ srm_student_portal_scraper/
 
 The API separates the **app session** from the **SRM portal session**.
 
-1. `GET /api/captcha` launches a browser context, performs the required open → reload, screenshots the CAPTCHA and keeps the page open for up to 5 minutes.
-2. `POST /api/login` types the credentials and CAPTCHA like a human, submits, and on success extracts the portal cookies.
+1. `GET /api/captcha` fetches the login page and stores its portal tokens and CAPTCHA image in the Durable Object for up to 5 minutes.
+2. `POST /api/login` sends the CAPTCHA image to OCR, submits credentials and portal telemetry, and on success extracts the portal cookies.
 3. Cookies are stored **server-side only** in `.sessions.json` (local) or Durable Object storage (Worker). The client only ever receives an app `sessionId`.
 4. Every data request reuses those cookies over plain HTTP and refreshes them if the portal rotates them.
 5. A **keep-alive** request runs every 10 minutes. As long as the portal keeps accepting the cookies, no new CAPTCHA is needed — including across server restarts.
@@ -204,7 +207,7 @@ curl -b cookies.txt "http://127.0.0.1:8787/api/internal-marks?sessionId=<session
 {
   "success": true,
   "sessionId": "188c122b-d0da-453c-bb38-4bcab420ab16",
-  "loginMode": "browser",
+  "loginMode": "browser+ocr",
   "expiresInSeconds": 300,
   "captchaImage": "iVBORw0KGgoAAAANSUhEUgAA...",
   "captchaDataUrl": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA..."
@@ -213,13 +216,19 @@ curl -b cookies.txt "http://127.0.0.1:8787/api/internal-marks?sessionId=<session
 
 The image is a PNG screenshot of the portal's CAPTCHA, so it renders directly in an `<img>` tag. The page stays open for 5 minutes; if it expires, the next `/api/login` returns `SESSION_NOT_FOUND` and a fresh CAPTCHA.
 
+> **No OCR happens here.** The image is only stored server-side. The OCR service
+> is called exclusively by `POST /api/login`, once credentials are submitted —
+> so fetching a CAPTCHA for display costs no OCR quota.
+
+`loginMode` is `browser+ocr` when `OCR_URL` is configured, `browser` otherwise.
+
 ---
 
 ### 2. Login & Scrape
 
 - **Method**: `POST`
 - **Endpoint**: `/login` or `/api/login`
-- **Latency**: ~15–25 s
+- **Latency**: ~15–25 s (plus ~0.7 s per OCR round-trip)
 - **Body**:
 
 ```json
@@ -233,6 +242,16 @@ The image is a PNG screenshot of the portal's CAPTCHA, so it renders directly in
 
 `sessionId` is optional when the `srm_session_id` cookie is present. **Android clients must send it explicitly** — the open browser page is bound to that ID.
 
+**When OCR is enabled** (`loginMode: "browser+ocr"`), `captcha` may be sent as an
+empty string — this endpoint is the trigger for OCR. What happens:
+
+1. The CAPTCHA image stored by `GET /api/captcha` is sent to the OCR service.
+2. If OCR answers, **that value is submitted and any typed value is ignored** (same image, service reads it more reliably).
+3. If OCR is unreachable or returns nothing, your typed `captcha` is used instead — one attempt, exactly as before.
+4. If the portal rejects an OCR answer, the page reloads, a new image is fetched and re-solved, up to `OCR_MAX_ATTEMPTS` (default 3) total attempts.
+
+So the OCR service is never contacted until this endpoint is called.
+
 #### Success (`200`)
 
 ```json
@@ -240,6 +259,7 @@ The image is a PNG screenshot of the portal's CAPTCHA, so it renders directly in
   "success": true,
   "message": "Login successful",
   "sessionId": "188c122b-d0da-453c-bb38-4bcab420ab16",
+  "attempts": 1,
   "attendance": [
     { "code": "21CSC201J", "name": "DATA STRUCTURES AND ALGORITHMS", "attended": 73, "total": 91, "percentage": 80.22 }
   ],
@@ -282,6 +302,8 @@ The image is a PNG screenshot of the portal's CAPTCHA, so it renders directly in
   "error": "Invalid credentials",
   "errorCode": "LOGIN_FAILED",
   "requiresCaptcha": true,
+  "ocr": true,
+  "captchaText": "kx66R5",
   "sessionId": "188c122b-...",
   "captchaImage": "iVBORw0KGgoAAAANSUhEUgAA...",
   "captchaDataUrl": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA..."
@@ -289,6 +311,18 @@ The image is a PNG screenshot of the portal's CAPTCHA, so it renders directly in
 ```
 
 A fresh CAPTCHA is always included so the client can retry immediately. Because the portal returns one generic message for both a wrong password and a wrong CAPTCHA, the API reports `LOGIN_FAILED` rather than guessing.
+
+- `captchaText` — the OCR read of the returned image, present when OCR is enabled. Send it back as `captcha` (or send an empty string and let OCR re-solve).
+- `ocr` — whether that `captchaText` came from the OCR service.
+- When OCR is enabled and already exhausted its retries, this response still carries a **new** image plus its freshly solved `captchaText`, so the next attempt starts on a different CAPTCHA.
+
+#### Rate limited (`429`)
+
+```json
+{ "success": false, "error": "The login service is busy. Please try again in a minute.", "errorCode": "BROWSER_RATE_LIMITED", "retryable": true }
+```
+
+Cloudflare Browser Rendering refused a new browser session. Retry after a minute — the Worker reuses a single browser per Durable Object rather than launching one per request, so this clears as stale sessions expire.
 
 ---
 
@@ -500,53 +534,67 @@ The 95 MB ONNX model cannot fit in a Worker bundle, so solving runs in a
 **separate Node service** that the Worker calls over HTTPS. Source lives in
 [`srm/ocr-service`](srm/ocr-service/README.md).
 
+**Deployed service:** `https://edutechsrmsolvercaptcha.goelaarav.dpdns.org`
+
 | | |
 |---|---|
 | Model | `captcha.onnx`, 95,401,304 bytes, CRNN, input `1×3×32×128` |
-| Accuracy on real SRM CAPTCHAs | 5/6 exact in spot checks; retries cover misses |
-| End-to-end | first-attempt login verified (`cLs8A5` → `HRDSystem.jsp`, `ping.valid=true`) |
+| Accuracy (verified) | **6/6 exact** on a fresh sweep, all visually confirmed; plus a first-attempt live login |
+| Latency | ~55 ms in-region, ~650 ms round-trip |
+| Auth | `Authorization: Bearer <OCR_API_KEY>`; `401` without it |
 
-### 1. Deploy the service
+### 1. The service
 
-**Setup guide:** [`srm/ocr-service/SETUP-PROMPT.md`](srm/ocr-service/SETUP-PROMPT.md) — a
-self-contained prompt you can hand straight to an AI on your own server. It
-covers install, model download, systemd/Docker, TLS, firewall and acceptance
-tests. It asks back for a public base URL and an API key.
+Standalone Node app (`onnxruntime-node` + `sharp`), runs under Docker or systemd
+behind a TLS reverse proxy. Full deploy guide:
+[`srm/ocr-service/SETUP-PROMPT.md`](srm/ocr-service/SETUP-PROMPT.md) — a
+self-contained prompt you can hand to an AI on your own server.
 
-### 2. Point the Worker at it
+### 2. Wiring the Worker
+
+Two values, two different homes — this split is deliberate:
+
+| Value | Where | Why |
+|---|---|---|
+| `OCR_URL` | `wrangler.jsonc` → `vars` (committed) | Not secret — just a hostname |
+| `OCR_API_KEY` | GitHub Actions secret → pushed to Cloudflare by CI | A key committed to git is exposed forever, in every clone and every `git log`, even in a private repo |
+
+`deploy.yml` syncs the key on every push:
 
 ```bash
-cd srm/cloudflare
-# set vars.OCR_URL in wrangler.jsonc, e.g. "https://ocr.example.com"
-npx wrangler secret put OCR_API_KEY    # paste the key the server reports
-npx wrangler deploy
+printf '%s' "$OCR_API_KEY" | npx wrangler secret put OCR_API_KEY
 ```
 
-`OCR_API_KEY` must be a **secret**, never a plain `vars` entry.
+If the secret is absent the step **skips without wiping** whatever is already on
+Cloudflare, so a deploy can never silently drop the key.
 
-### What changes once it is wired
+To rotate: update the GitHub secret (`Settings → Secrets and variables →
+Actions`) and push. To disable OCR entirely, empty `vars.OCR_URL`.
 
-- `GET /api/captcha` → **unchanged behaviour**: it screenshots the CAPTCHA and stores the image in the Durable Object. **No OCR call is made here.**
-- `POST /api/login` → **this is the only place OCR runs**, because that is when the credentials are actually submitted:
-  1. The stored image is sent to the OCR service. If it answers, that answer is used — the typed CAPTCHA is ignored, because both describe the same image and the service reads it more reliably.
-  2. If the service is unreachable or `OCR_URL` is empty, whatever the client typed is used instead (1 attempt, unchanged from today).
+### What happens at runtime
+
+- `GET /api/captcha` → screenshots the CAPTCHA and stores the image in the Durable Object. **No OCR call.** Nothing is spent until somebody actually tries to log in.
+- `POST /api/login` → **the only place OCR runs**:
+  1. The stored image goes to the OCR service. If it answers, that answer is submitted and any typed CAPTCHA is ignored — same image, the service reads it more reliably.
+  2. If the service is unreachable or `OCR_URL` is empty, the typed CAPTCHA is used instead (1 attempt, unchanged from before).
   3. If the portal rejects an OCR answer, the Worker reloads the login page, re-solves the new image, and retries up to `OCR_MAX_ATTEMPTS` (default 3, max 5).
-  4. Failures return a fresh `captchaImage` **and** `captchaText`, so the client can retry.
-- So the OCR service is **never called until somebody tries to log in**, and a misconfigured deploy degrades to the current human CAPTCHA rather than breaking login.
+  4. Failures return a fresh `captchaImage` **and** `captchaText`, so the client can retry without another round-trip.
+
+A misconfigured or offline OCR service degrades to the human CAPTCHA — it can
+never break login.
 
 ### Environment
 
 | Variable | Where | Default | Purpose |
 |---|---|---|---|
-| `OCR_URL` | `wrangler.jsonc` `vars` | `""` | Public base URL of the OCR service; empty disables OCR |
-| `OCR_API_KEY` | `wrangler secret` | — | Bearer token sent to the OCR service |
+| `OCR_URL` | `wrangler.jsonc` `vars` | `""` | Public base URL; empty disables OCR |
+| `OCR_API_KEY` | GitHub secret → Cloudflare | — | Bearer token sent to the OCR service |
 | `OCR_MAX_ATTEMPTS` | `wrangler.jsonc` `vars` | `"3"` | Automatic retries per login (capped at 5) |
 
-> **UX note:** the backend now ignores a typed CAPTCHA whenever OCR is
-> reachable, so what you type no longer matters — any non-empty value satisfies
-> the frontend's required-field check. For a genuinely zero-touch login the
-> frontend would still have to drop that required check (a small client change);
-> everything else is already automatic.
+> **UX note:** the backend ignores a typed CAPTCHA whenever OCR is reachable, so
+> what you type no longer matters — any non-empty value satisfies the frontend's
+> required-field check. For genuinely zero-touch login the frontend still has to
+> drop that check (a small client change); everything else is already automatic.
 
 ---
 

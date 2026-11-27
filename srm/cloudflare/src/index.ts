@@ -1,15 +1,12 @@
-import { connect, launch } from "@cloudflare/playwright";
 import { DurableObject } from "cloudflare:workers";
 import {
   DirectSrmScraper,
-  LOGIN_URL,
   PortalAuthError,
   AttendanceRow,
   MarksReport,
   InternalMarkRow,
   UnifiedSubjectRecord,
-  USER_AGENT,
-  bytesToBase64,
+  StoredPortalSession,
   cleanText,
   errCode,
   errMsg,
@@ -19,14 +16,7 @@ const KEEPALIVE_MS = 10 * 60 * 1000;
 const SESSION_POOL_SIZE = 2;
 const SESSION_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 365;
 
-// The login page must stay open between GET /api/captcha and POST /api/login,
-// so the browser session is kept warm (Cloudflare allows 10s..600s).
-const BROWSER_KEEP_ALIVE_MS = 600_000;
-const LOGIN_PAGE_TIMEOUT_MS = 45_000;
-const CAPTCHA_WAIT_TIMEOUT_MS = 15_000;
-
 export interface Env {
-  BROWSER: Fetcher;
   SRM_SESSION: DurableObjectNamespace;
   CACHE?: KVNamespace;
   /** Base URL of the standalone OCR service, e.g. https://ocr.example.com */
@@ -75,11 +65,6 @@ function cookieSessionId(request: Request): string | null {
   return match ? decodeURIComponent(match[1]) : null;
 }
 
-function isBrowserRateLimited(error: unknown): boolean {
-  const message = errMsg(error).toLowerCase();
-  return message.includes("429") || message.includes("rate limit");
-}
-
 /**
  * Sends a CAPTCHA image to the standalone OCR service and returns the text.
  * Returns null when OCR is not configured or the service is unavailable, so the
@@ -120,399 +105,18 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
   });
 }
 
-type LiveLogin = {
-  browser: any;
-  context: any;
-  page: any;
-  createdAt: number;
-  lastUsedAt: number;
-};
-
-/**
- * Keeps a real Chromium session open for the CAPTCHA step and reconnects to it
- * for the login step.
- *
- * The portal rejects plain HTTP logins: it needs a WAF (TS*) cookie, a
- * server-issued `secureToken`, per-page-load guard tokens and genuine mouse /
- * keyboard telemetry. So the login form is driven in a browser and only the
- * resulting cookies are reused for the (cheap) direct-HTTP scraping.
- */
-class BrowserLoginPool {
-  private live = new Map<string, LiveLogin>();
-  private browser: any = null;
-  private env: Env;
-  private storage: DurableObjectStorage;
-
-  constructor(env: Env, storage: DurableObjectStorage) {
-    this.env = env;
-    this.storage = storage;
-  }
-
-  private async newContext(browser: any): Promise<any> {
-    const context = await browser.newContext({
-      userAgent: USER_AGENT,
-      viewport: { width: 1366, height: 768 },
-      locale: "en-IN",
-      timezoneId: "Asia/Kolkata",
-    });
-
-    // Hide the automation markers the portal's telemetry inspects.
-    await context.addInitScript(`
-      Object.defineProperty(navigator, 'webdriver', { get: () => false });
-      Object.defineProperty(navigator, 'languages', { get: () => ['en-IN', 'en', 'en-US'] });
-      Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-      window.chrome = { runtime: {} };
-    `);
-
-    return context;
-  }
-
-  /**
-   * The portal only accepts a login on the second page load, so every fresh
-   * attempt loads the page, waits, then reloads before the CAPTCHA is captured.
-   */
-  private async openLoginPage(page: any): Promise<void> {
-    await page.goto(LOGIN_URL, { waitUntil: "domcontentloaded", timeout: LOGIN_PAGE_TIMEOUT_MS });
-    await page.waitForTimeout(1_200);
-    await page.reload({ waitUntil: "domcontentloaded", timeout: LOGIN_PAGE_TIMEOUT_MS });
-    await page
-      .waitForFunction(
-        `(() => {
-          const img = document.querySelector('#secure_captcha');
-          return Boolean(img && img.src.startsWith('blob:'));
-        })()`,
-        undefined,
-        { timeout: CAPTCHA_WAIT_TIMEOUT_MS }
-      )
-      .catch(() => {});
-    await page.waitForTimeout(400);
-  }
-
-  private async captureCaptcha(page: any): Promise<string> {
-    const image = await page.locator("#secure_captcha").screenshot({ timeout: CAPTCHA_WAIT_TIMEOUT_MS });
-    return bytesToBase64(image instanceof Uint8Array ? image : new Uint8Array(image));
-  }
-
-  /**
-   * Reuses the browser that is already open, reconnecting to the stored Browser
-   * Rendering session if the Durable Object was evicted. Only launches a new
-   * browser when nothing can be resumed: Browser Rendering rate-limits new
-   * launches, and one launch per page refresh quickly exhausts it with a 429.
-   */
-  private async acquireBrowser(allowLaunch = true): Promise<any | null> {
-    if (this.browser) {
-      try {
-        if (typeof this.browser.isConnected !== "function" || this.browser.isConnected()) {
-          return this.browser;
-        }
-      } catch {}
-      this.browser = null;
-    }
-
-    const stored = await this.storage.get<string>("browsersession:shared").catch(() => null);
-    if (stored) {
-      try {
-        const browser: any = await connect(this.env.BROWSER, { sessionId: stored });
-        this.browser = browser;
-        return browser;
-      } catch {
-        await this.storage.delete("browsersession:shared").catch(() => {});
-      }
-    }
-
-    if (!allowLaunch) return null;
-
-    const browser: any = await this.launchWithRetry();
-    this.browser = browser;
-    const browserSessionId =
-      typeof browser.sessionId === "function" ? browser.sessionId() : undefined;
-    if (browserSessionId) {
-      await this.storage.put("browsersession:shared", browserSessionId).catch(() => {});
-    }
-    return browser;
-  }
-
-  private async launchWithRetry(): Promise<any> {
-    try {
-      return await launch(this.env.BROWSER, { keep_alive: BROWSER_KEEP_ALIVE_MS });
-    } catch (error) {
-      if (!isBrowserRateLimited(error)) throw error;
-      // Another session may be releasing its slot right now, so one short retry
-      // is usually enough — much better than failing the CAPTCHA outright.
-      await new Promise((resolve) => setTimeout(resolve, 3_000));
-      return launch(this.env.BROWSER, { keep_alive: BROWSER_KEEP_ALIVE_MS });
-    }
-  }
-
-  /** Opens the login page and returns its CAPTCHA image. */
-  async start(sessionId: string): Promise<string> {
-    const existing = await this.resume(sessionId);
-    if (existing) {
-      try {
-        await this.openLoginPage(existing.page);
-        existing.lastUsedAt = Date.now();
-        return await this.captureCaptcha(existing.page);
-      } catch {
-        // The page went bad (crashed or was closed); drop just this context and
-        // fall through. The browser itself is still usable.
-        await this.discardEntry(sessionId);
-      }
-    }
-
-    // Defensive: a Durable Object is per session, but never keep more than one
-    // login page alive at a time.
-    if (this.live.size >= SESSION_POOL_SIZE) {
-      for (const id of Array.from(this.live.keys())) {
-        if (id !== sessionId) await this.closeSession(id).catch(() => {});
-      }
-    }
-
-    const browser: any = await this.acquireBrowser();
-    const context = await this.newContext(browser);
-    const page = await context.newPage();
-
-    try {
-      await this.openLoginPage(page);
-      const captchaImageBase64 = await this.captureCaptcha(page);
-
-      this.live.set(sessionId, {
-        browser,
-        context,
-        page,
-        createdAt: Date.now(),
-        lastUsedAt: Date.now(),
-      });
-
-      const browserSessionId =
-        typeof browser.sessionId === "function" ? browser.sessionId() : undefined;
-      if (browserSessionId) {
-        await this.storage.put(`browsersession:${sessionId}`, browserSessionId).catch(() => {});
-      }
-
-      return captchaImageBase64;
-    } catch (error) {
-      try {
-        await page.close();
-      } catch {}
-      try {
-        await context.close();
-      } catch {}
-      throw error;
-    }
-  }
-
-  /** Returns the live page, reconnecting to a stored browser session if needed. */
-  private async resume(sessionId: string): Promise<LiveLogin | null> {
-    const cached = this.live.get(sessionId);
-    if (cached) {
-      try {
-        if (typeof cached.page.isClosed !== "function" || !cached.page.isClosed()) {
-          cached.lastUsedAt = Date.now();
-          return cached;
-        }
-      } catch {}
-      this.live.delete(sessionId);
-    }
-
-    const stored =
-      (await this.storage.get<string>(`browsersession:${sessionId}`).catch(() => null)) ||
-      (await this.storage.get<string>("browsersession:shared").catch(() => null));
-    if (!stored) return null;
-
-    try {
-      const browser: any = await this.acquireBrowser(false);
-      if (!browser) return null;
-      const contexts: any[] = typeof browser.contexts === "function" ? browser.contexts() : [];
-      if (!contexts.length) return null;
-
-      const context = contexts[contexts.length - 1];
-      const pages: any[] = typeof context.pages === "function" ? context.pages() : [];
-      const page = pages.length ? pages[pages.length - 1] : await context.newPage();
-      const entry: LiveLogin = {
-        browser,
-        context,
-        page,
-        createdAt: Date.now(),
-        lastUsedAt: Date.now(),
-      };
-      this.live.set(sessionId, entry);
-      return entry;
-    } catch {
-      return null;
-    }
-  }
-
-  /** Re-opens the login page on the existing session and returns a new CAPTCHA. */
-  async refresh(sessionId: string): Promise<string> {
-    const entry = await this.resume(sessionId);
-    if (!entry) return this.start(sessionId);
-    await this.openLoginPage(entry.page);
-    entry.lastUsedAt = Date.now();
-    return this.captureCaptcha(entry.page);
-  }
-
-  private async typeLikeHuman(page: any, selector: string, value: string, delay: number): Promise<void> {
-    const box = await page.locator(selector).boundingBox();
-    if (box) {
-      await page.mouse.move(box.x - 80, box.y + 30, { steps: 5 });
-      await page.mouse.move(box.x + 12, box.y + 10, { steps: 6 });
-      await page.mouse.click(box.x + 12, box.y + 10);
-    } else {
-      await page.locator(selector).click();
-    }
-    await page.waitForTimeout(120 + Math.floor(Math.random() * 120));
-    await page.keyboard.type(value, { delay });
-  }
-
-  private async readError(page: any): Promise<string> {
-    return page.evaluate(
-      `(() => {
-        const el = document.querySelector('.alert-danger, .alert');
-        return el ? el.innerText.replace(/\\s+/g, ' ').trim() : '';
-      })()`
-    );
-  }
-
-  /** Types the credentials like a human, submits, and returns the portal cookies. */
-  async submit(
-    sessionId: string,
-    netId: string,
-    password: string,
-    captcha: string
-  ): Promise<[string, string][]> {
-    const entry = await this.resume(sessionId);
-    if (!entry) {
-      throw new PortalAuthError(
-        "Login page is no longer open. Request a new CAPTCHA.",
-        "SESSION_NOT_FOUND",
-        true
-      );
-    }
-
-    const { page, context } = entry;
-    entry.lastUsedAt = Date.now();
-
-    try {
-      await this.typeLikeHuman(page, "#username", netId, 110);
-      await this.typeLikeHuman(page, "#password", password, 95);
-      await this.typeLikeHuman(page, "#captcha", captcha, 165);
-
-      const button = await page.locator("#btnLogin").boundingBox();
-      await page.waitForTimeout(200);
-      if (button) {
-        await page.mouse.move(button.x + 40, button.y + 15, { steps: 9 });
-        await Promise.all([
-          page.waitForLoadState("domcontentloaded", { timeout: LOGIN_PAGE_TIMEOUT_MS }).catch(() => {}),
-          page.mouse.click(button.x + 40, button.y + 15),
-        ]);
-      } else {
-        await Promise.all([
-          page.waitForLoadState("domcontentloaded", { timeout: LOGIN_PAGE_TIMEOUT_MS }).catch(() => {}),
-          page.locator("#btnLogin").click(),
-        ]);
-      }
-      // Let the post-back and any redirects settle before inspecting the page.
-      await page.waitForLoadState("networkidle", { timeout: 20_000 }).catch(() => {});
-      await page.waitForTimeout(1_500);
-
-      const url = page.url();
-      const stillOnLoginPage = /youLogin\.jsp|LoginServlet/i.test(url);
-      const portalMessage = await this.readError(page).catch(() => "");
-
-      const cookies = await context.cookies();
-      const entries: [string, string][] = cookies.map((cookie: any) => [cookie.name, cookie.value]);
-
-      // The URL alone is unreliable: a successful POST can still be observed on
-      // LoginServlet while the redirect is in flight. Ask the portal whether the
-      // cookies it handed out actually work.
-      const ping = await DirectSrmScraper.pingAuthenticatedSession(entries);
-      if (!ping.valid) {
-        // Keep the page open so the caller can serve a fresh CAPTCHA on it
-        // without having to launch another browser.
-        // The portal answers "Invalid credentials" for a wrong CAPTCHA too, so
-        // both cases surface as a retryable login failure.
-        throw new PortalAuthError(
-          portalMessage ||
-            (stillOnLoginPage
-              ? "The portal rejected the login attempt."
-              : "The portal did not accept the session."),
-          "LOGIN_FAILED",
-          true
-        );
-      }
-
-      // Login succeeded: the browser is no longer needed.
-      await this.closeSession(sessionId).catch(() => {});
-      return ping.cookies;
-    } catch (error) {
-      if (error instanceof PortalAuthError) throw error;
-      await this.closeSession(sessionId).catch(() => {});
-      throw new PortalAuthError(`Browser login failed: ${errMsg(error)}`, "LOGIN_FAILED", true);
-    }
-  }
-
-  /**
-   * Drops one session's page and context but keeps the browser alive, so the
-   * next CAPTCHA can open a fresh page without a new (rate-limited) launch.
-   */
-  private async discardEntry(sessionId: string): Promise<void> {
-    const entry = this.live.get(sessionId);
-    this.live.delete(sessionId);
-    if (!entry) return;
-    try {
-      await entry.page.close();
-    } catch {}
-    try {
-      await entry.context.close();
-    } catch {}
-    await this.storage.delete(`browsersession:${sessionId}`).catch(() => {});
-  }
-
-  async closeSession(sessionId: string): Promise<void> {
-    const entry = this.live.get(sessionId);
-    this.live.delete(sessionId);
-
-    if (entry) {
-      try {
-        await entry.page.close();
-      } catch {}
-      try {
-        await entry.context.close();
-      } catch {}
-      // Only tear the browser down once no other login page needs it.
-      if (this.live.size === 0) {
-        try {
-          await entry.browser.close();
-        } catch {}
-        this.browser = null;
-        await this.storage.delete("browsersession:shared").catch(() => {});
-      }
-    }
-
-    await this.storage.delete(`browsersession:${sessionId}`).catch(() => {});
-  }
-
-  async closeAll(): Promise<void> {
-    for (const id of Array.from(this.live.keys())) {
-      await this.closeSession(id).catch(() => {});
-    }
-  }
-}
-
 export class SrmSession extends DurableObject<Env> {
-  private pool: BrowserLoginPool;
   private cache: KVNamespace | Map<string, string>;
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.cache = env.CACHE || new Map();
-    this.pool = new BrowserLoginPool(env, ctx.storage);
   }
 
   /**
-   * Browser steps must not overlap for the same session: two concurrent
-   * /api/captcha calls would otherwise fight over the same page.
+   * Login steps must not overlap for the same session: two concurrent
+   * /api/captcha calls would otherwise overwrite each other's pending session.
    */
   private serialize<T>(task: () => Promise<T>): Promise<T> {
     const next = this.queue.then(task, task);
@@ -533,7 +137,7 @@ export class SrmSession extends DurableObject<Env> {
       }
 
       if (request.method === "GET" && url.pathname === "/health") {
-        return jsonResponse({ ok: true, version: "2.6.0", loginMode: this.loginMode() }, 200, headers);
+        return jsonResponse({ ok: true, version: "2.7.0", loginMode: this.loginMode() }, 200, headers);
       }
 
       if (request.method === "GET" && (url.pathname === "/captcha" || url.pathname === "/api/captcha")) {
@@ -572,13 +176,15 @@ export class SrmSession extends DurableObject<Env> {
     const headers = corsHeaders(request.headers.get("origin"));
 
     try {
-      // Drives a real browser: open the login page, reload it (the portal only
-      // accepts the second load), then screenshot the CAPTCHA.
-      const captchaImageBase64 = await this.pool.start(sessionId);
+      // Plain HTTP: fetch the login page, capture the WAF cookie, the
+      // server-issued secureToken and the guard tokens, then download the
+      // CAPTCHA with the X-Domain-Proof header the page's own JS uses.
+      const portal = await DirectSrmScraper.fetchCaptchaSession();
+      const captchaImageBase64 = portal.captchaImageBase64 || "";
 
-      // No OCR here — only remember the image. Solving happens in /api/login,
-      // once the credentials are actually submitted.
-      await this.ctx.storage.put(`captchaimg:${sessionId}`, captchaImageBase64).catch(() => {});
+      // No OCR here — only remember the pending portal session. Solving
+      // happens in /api/login, once the credentials are actually submitted.
+      await this.ctx.storage.put(`httpsession:${sessionId}`, JSON.stringify(portal)).catch(() => {});
       await this.setAlarm();
 
       return jsonResponse({
@@ -590,16 +196,29 @@ export class SrmSession extends DurableObject<Env> {
         captchaDataUrl: `data:image/png;base64,${captchaImageBase64}`,
       }, 200, { ...headers, "set-cookie": sessionCookie(sessionId) });
     } catch (err) {
-      if (isBrowserRateLimited(err)) {
-        return jsonResponse({
-          success: false,
-          error: "The login service is busy. Please try again in a minute.",
-          errorCode: "BROWSER_RATE_LIMITED",
-          retryable: true,
-        }, 429, headers);
-      }
-      return jsonResponse({ success: false, error: `Failed to fetch captcha: ${errMsg(err)}` }, 500, headers);
+      return jsonResponse({
+        success: false,
+        error: `Failed to fetch captcha: ${errMsg(err)}`,
+        errorCode: "CAPTCHA_FETCH_FAILED",
+        retryable: true,
+      }, 502, headers);
     }
+  }
+
+  private async readPortalSession(sessionId: string): Promise<StoredPortalSession | null> {
+    const raw = await this.ctx.storage.get<string>(`httpsession:${sessionId}`).catch(() => undefined);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as StoredPortalSession;
+    } catch {
+      return null;
+    }
+  }
+
+  private async storePortalSession(sessionId: string, portal: StoredPortalSession): Promise<string> {
+    await this.ctx.storage.put(`httpsession:${sessionId}`, JSON.stringify(portal)).catch(() => {});
+    await this.setAlarm();
+    return portal.captchaImageBase64 || "";
   }
 
   private async handleLogin(request: Request): Promise<Response> {
@@ -623,19 +242,26 @@ export class SrmSession extends DurableObject<Env> {
 
     const ocrEnabled = Boolean((this.env.OCR_URL || "").trim());
 
-    // The image the client was shown. OCR is only allowed now, because the
-    // credentials have actually been submitted — the service is never called
-    // from GET /api/captcha.
-    const shownImage =
-      (await this.ctx.storage.get<string>(`captchaimg:${sessionId}`).catch(() => undefined)) || "";
+    // The pending HTTP session created by GET /api/captcha: the portal cookies,
+    // the server-issued tokens and the exact image the client was shown. OCR is
+    // only allowed now, because the credentials have actually been submitted —
+    // the service is never called from GET /api/captcha.
+    let portal = await this.readPortalSession(sessionId);
+
+    // A client that posts without asking for a CAPTCHA first still works: fetch
+    // a session on its behalf.
+    if (!portal) {
+      portal = await DirectSrmScraper.fetchCaptchaSession().catch(() => null);
+      if (portal) await this.storePortalSession(sessionId, portal);
+    }
 
     let captcha = "";
     let solvedByOcr = false;
 
     // When OCR is available it wins over a typed answer: both describe the same
     // image, but the service is the more reliable reader.
-    if (ocrEnabled && shownImage) {
-      const solved = await solveCaptchaRemote(this.env, shownImage);
+    if (ocrEnabled && portal?.captchaImageBase64) {
+      const solved = await solveCaptchaRemote(this.env, portal.captchaImageBase64);
       if (solved) {
         captcha = solved;
         solvedByOcr = true;
@@ -647,32 +273,22 @@ export class SrmSession extends DurableObject<Env> {
       captcha = manualCaptcha;
     }
 
-    // Nothing to work with (no stored image, empty form): fetch a new CAPTCHA
-    // and solve that instead.
-    if (!captcha) {
-      const freshCaptcha = await this.pool.refresh(sessionId).catch(() => null);
-      if (freshCaptcha && ocrEnabled) {
-        const solved = await solveCaptchaRemote(this.env, freshCaptcha);
-        if (solved) {
-          captcha = solved;
-          solvedByOcr = true;
-        }
-      }
-    }
-
-    if (!captcha) {
-      // Refresh again on purpose: the client gets a different CAPTCHA than the
-      // one just refused, so its answer never lands on a stale image.
-      const freshCaptcha = await this.pool.refresh(sessionId).catch(() => null);
+    if (!captcha || !portal) {
+      // Nothing usable to submit. Hand back a fresh CAPTCHA (and its OCR read,
+      // when available) so the client can retry immediately.
+      const fresh = await DirectSrmScraper.fetchCaptchaSession().catch(() => null);
+      const freshImage = fresh ? await this.storePortalSession(sessionId, fresh) : "";
+      const freshText = freshImage && ocrEnabled ? await solveCaptchaRemote(this.env, freshImage) : null;
       return jsonResponse({
         success: false,
         error: "Captcha required",
         errorCode: "CAPTCHA_REQUIRED",
         requiresCaptcha: true,
-        ocr: false,
+        ocr: Boolean(freshText),
+        captchaText: freshText || undefined,
         sessionId,
-        captchaImage: freshCaptcha || undefined,
-        captchaDataUrl: freshCaptcha ? `data:image/png;base64,${freshCaptcha}` : undefined,
+        captchaImage: freshImage || undefined,
+        captchaDataUrl: freshImage ? `data:image/png;base64,${freshImage}` : undefined,
       }, 400, { ...headers, "set-cookie": sessionCookie(sessionId) });
     }
 
@@ -683,12 +299,9 @@ export class SrmSession extends DurableObject<Env> {
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        // Type the credentials into the still-open browser page like a human and
-        // collect the portal cookies it ends up with.
-        const cookies = await this.pool.submit(sessionId, netId, password, captcha);
-
-        // Everything after login is plain HTTP — no browser needed.
-        const result = await DirectSrmScraper.scrapeWithAuthenticatedSession(cookies);
+        // Plain HTTP login: submits the form with the secureToken and the guard
+        // tokens captured with the image, then scrapes with the cookies it got.
+        const result = await DirectSrmScraper.submitLoginAndScrape(portal, netId, password, captcha);
 
         const cacheEntry: CacheEntry = {
           attendance: result.attendance,
@@ -706,7 +319,7 @@ export class SrmSession extends DurableObject<Env> {
 
         await this.ctx.storage.put(`portaldata:${sessionId}`, JSON.stringify(cacheEntry));
         await this.ctx.storage.delete(`portalsession:${sessionId}`);
-        await this.ctx.storage.delete(`captchaimg:${sessionId}`).catch(() => {});
+        await this.ctx.storage.delete(`httpsession:${sessionId}`).catch(() => {});
         await this.setAlarm();
 
         return jsonResponse({
@@ -730,31 +343,25 @@ export class SrmSession extends DurableObject<Env> {
           (loginErr.code === "LOGIN_FAILED" || loginErr.code === "INVALID_CAPTCHA");
 
         // Only retry when the portal rejected the submitted form; failures
-        // after a successful login must not burn more browser sessions.
+        // after a successful login must not burn more attempts.
         if (!rejectedByPortal || attempt >= maxAttempts) break;
 
-        const freshCaptcha = await this.pool.refresh(sessionId).catch(() => null);
-        const solved = freshCaptcha ? await solveCaptchaRemote(this.env, freshCaptcha) : null;
+        const fresh = await DirectSrmScraper.fetchCaptchaSession().catch(() => null);
+        if (!fresh) break;
+        portal = fresh;
+        await this.storePortalSession(sessionId, fresh);
+        const solved = fresh.captchaImageBase64
+          ? await solveCaptchaRemote(this.env, fresh.captchaImageBase64)
+          : null;
         if (!solved) break;
         captcha = solved;
       }
     }
 
-    if (isBrowserRateLimited(lastError)) {
-      return jsonResponse({
-        success: false,
-        error: "The login service is busy. Please try again in a minute.",
-        errorCode: "BROWSER_RATE_LIMITED",
-        retryable: true,
-      }, 429, headers);
-    }
-
     // Always hand back a fresh CAPTCHA so the client can retry immediately.
-    const freshCaptcha = await this.pool.refresh(sessionId).catch(() => null);
-    const freshText = freshCaptcha ? await solveCaptchaRemote(this.env, freshCaptcha) : null;
-    if (freshCaptcha) {
-      await this.ctx.storage.put(`captchaimg:${sessionId}`, freshCaptcha).catch(() => {});
-    }
+    const fresh = await DirectSrmScraper.fetchCaptchaSession().catch(() => null);
+    const freshImage = fresh ? await this.storePortalSession(sessionId, fresh) : "";
+    const freshText = freshImage && ocrEnabled ? await solveCaptchaRemote(this.env, freshImage) : null;
 
     return jsonResponse({
       success: false,
@@ -764,8 +371,8 @@ export class SrmSession extends DurableObject<Env> {
       ocr: Boolean(freshText),
       captchaText: freshText || undefined,
       sessionId,
-      captchaImage: freshCaptcha || undefined,
-      captchaDataUrl: freshCaptcha ? `data:image/png;base64,${freshCaptcha}` : undefined,
+      captchaImage: freshImage || undefined,
+      captchaDataUrl: freshImage ? `data:image/png;base64,${freshImage}` : undefined,
     }, 400, { ...headers, "set-cookie": sessionCookie(sessionId) });
   }
 
@@ -776,7 +383,7 @@ export class SrmSession extends DurableObject<Env> {
   }
 
   private loginMode(): string {
-    return (this.env.OCR_URL || "").trim() ? "browser+ocr" : "browser";
+    return (this.env.OCR_URL || "").trim() ? "http+ocr" : "http";
   }
 
   private async handleAttendance(request: Request): Promise<Response> {
@@ -898,10 +505,9 @@ export class SrmSession extends DurableObject<Env> {
     const headers = corsHeaders(request.headers.get("origin"));
 
     if (sessionId) {
-      await this.pool.closeSession(sessionId);
       await this.ctx.storage.delete(`portalsession:${sessionId}`);
       await this.ctx.storage.delete(`portaldata:${sessionId}`);
-      await this.ctx.storage.delete(`captchaimg:${sessionId}`).catch(() => {});
+      await this.ctx.storage.delete(`httpsession:${sessionId}`).catch(() => {});
     }
     return jsonResponse({ success: true, message: "Logged out successfully" }, 200, { ...headers, "set-cookie": expiredSessionCookie() });
   }
@@ -958,11 +564,11 @@ export class SrmSession extends DurableObject<Env> {
    * SESSION_EXPIRED.
    */
   async alarm(): Promise<void> {
-    // CAPTCHA images are only meaningful while a login is pending. The alarm
-    // resets on every request, so anything still here outlived the login
-    // window — drop them so they do not accumulate.
-    const staleCaptchas = await this.ctx.storage.list<string>({ prefix: "captchaimg:" });
-    for (const key of staleCaptchas.keys()) {
+    // Pending CAPTCHA sessions are only meaningful while a login is in flight.
+    // The alarm resets on every request, so anything still here outlived the
+    // login window — drop them so they do not accumulate.
+    const staleSessions = await this.ctx.storage.list<string>({ prefix: "httpsession:" });
+    for (const key of staleSessions.keys()) {
       await this.ctx.storage.delete(key).catch(() => {});
     }
 
@@ -1007,7 +613,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 
   if (request.method === "GET" && url.pathname === "/health") {
     return jsonResponse(
-      { ok: true, service: "srm-attendance-scraper", version: "2.6.0", loginMode: env.OCR_URL ? "browser+ocr" : "browser" },
+      { ok: true, service: "srm-attendance-scraper", version: "2.7.0", loginMode: env.OCR_URL ? "http+ocr" : "http" },
       200,
       headers
     );
