@@ -204,11 +204,14 @@ export class BrowserLoginManager {
     entry.lastUsedAt = Date.now();
 
     try {
-      await this.typeLikeHuman(page, "#username", netId, 110);
-      await this.typeLikeHuman(page, "#password", password, 95);
-      await this.typeLikeHuman(page, "#captcha", captcha, 165);
+      // The current portal UI no longer guarantees stable element IDs. Scope
+      // the fields to the login form and target their semantic names instead.
+      await this.typeLikeHuman(page, '#login_form input[name="username"]:visible, form[action*="LoginServlet"] input[name="username"]:visible', netId, 110);
+      await this.typeLikeHuman(page, '#login_form input[name="password"]:visible, form[action*="LoginServlet"] input[name="password"]:visible', password, 95);
+      await this.typeLikeHuman(page, '#login_form input[name="captcha"]:visible, form[action*="LoginServlet"] input[name="captcha"]:visible', captcha, 165);
 
-      const button = await page.locator("#btnLogin").boundingBox();
+      const submit = page.locator('#login_form button[type="submit"]:visible, form[action*="LoginServlet"] button[type="submit"]:visible').first();
+      const button = await submit.boundingBox();
       await page.waitForTimeout(200);
       if (button) {
         await page.mouse.move(button.x + 40, button.y + 15, { steps: 9 });
@@ -219,7 +222,7 @@ export class BrowserLoginManager {
       } else {
         await Promise.all([
           page.waitForLoadState("domcontentloaded", { timeout: 60_000 }).catch(() => {}),
-          page.locator("#btnLogin").click(),
+          submit.click(),
         ]);
       }
       // Let the post-back and any redirects settle before inspecting the page.
