@@ -1,7 +1,9 @@
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import { DirectSrmScraper } from "../cloudflare/src/scraper.js";
 
-const LOGIN_URL = "https://sp.srmist.edu.in/srmiststudentportal/students/loginManager/youLogin.jsp";
+// youLogin.jsp is now a Google-only sign-in page. LoginServlet still serves the
+// legacy username/password/CAPTCHA form that this browser login drives.
+const LOGIN_URL = "https://sp.srmist.edu.in/srmiststudentportal/LoginServlet";
 
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -41,10 +43,10 @@ export type BrowserLoginResult = {
 /**
  * Drives a real Chromium instance for the SRM login form.
  *
- * The portal's login endpoint is gated by a WAF cookie (TS...) plus client-side
- * telemetry, and it silently rejects requests that look automated. A plain
- * `fetch()` POST can never succeed, so the login step runs in a browser and the
- * resulting cookies are then reused for the (much cheaper) direct-HTTP scraping.
+ * The legacy LoginServlet page is gated by a WAF cookie (TS...) and client-side
+ * checks. The Cloudflare worker performs the same login with a plain fetch, but
+ * this browser path is kept for environments that need a real browser session.
+ * The cookies it produces are reused for the direct-HTTP scraping.
  */
 export class BrowserLoginManager {
   private browser: Browser | null = null;

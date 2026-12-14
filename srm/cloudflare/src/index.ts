@@ -139,7 +139,7 @@ export class SrmSession extends DurableObject<Env> {
       }
 
       if (request.method === "GET" && url.pathname === "/health") {
-        return jsonResponse({ ok: true, version: "2.7.0", loginMode: this.loginMode() }, 200, headers);
+        return jsonResponse({ ok: true, version: "2.8.0", loginMode: this.loginMode() }, 200, headers);
       }
 
       if (request.method === "GET" && (url.pathname === "/captcha" || url.pathname === "/api/captcha")) {
@@ -349,7 +349,9 @@ export class SrmSession extends DurableObject<Env> {
 
         const rejectedByPortal =
           loginErr instanceof PortalAuthError &&
-          (loginErr.code === "LOGIN_FAILED" || loginErr.code === "INVALID_CAPTCHA");
+          (loginErr.code === "LOGIN_FAILED" ||
+            loginErr.code === "INVALID_CAPTCHA" ||
+            loginErr.code === "INVALID_CREDENTIALS");
 
         // Only retry when the portal rejected the submitted form; failures
         // after a successful login must not burn more attempts.
@@ -635,7 +637,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 
   if (request.method === "GET" && url.pathname === "/health") {
     return jsonResponse(
-      { ok: true, service: "srm-attendance-scraper", version: "2.7.0", loginMode: env.OCR_URL ? "http+ocr" : "http" },
+      { ok: true, service: "srm-attendance-scraper", version: "2.8.0", loginMode: env.OCR_URL ? "http+ocr" : "http" },
       200,
       headers
     );

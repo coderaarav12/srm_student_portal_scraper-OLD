@@ -196,6 +196,27 @@ function classifyLoginError(message: string): string {
   return "LOGIN_FAILED";
 }
 
+/**
+ * The portal now serves a Google-identity sign-in page at youLogin.jsp. The
+ * legacy `LoginServlet` page is still reachable and still accepts the
+ * username/password/CAPTCHA form, which is what the scraper drives. The Google
+ * page is identified by its title because the legacy page also embeds the
+ * Google widget as an alternative sign-in option.
+ */
+function isGoogleLoginPage(html: string): boolean {
+  return /<title[^>]*>\s*Student Portal Sign In\s*<\/title>/i.test(html);
+}
+
+function isPortalLoggedOut(html: string, location: string): boolean {
+  return (
+    location.includes("youLogin.jsp") ||
+    location.includes("LoginServlet") ||
+    /loginManager\/youLogin\.jsp/i.test(html) ||
+    /name=["'](?:username|password|captcha)["']/i.test(html) ||
+    isGoogleLoginPage(html)
+  );
+}
+
 function extractPortalLoginError(html: string): string {
   const $ = loadHtml(html);
   const selectors = [
@@ -749,11 +770,7 @@ export class DirectSrmScraper {
     const hrdLocation = hrdRes.headers.get("location") || "";
     const hrdHtml = await hrdRes.text();
 
-    if (
-      hrdLocation.includes("youLogin.jsp") ||
-      /loginManager\/youLogin\.jsp/i.test(hrdHtml) ||
-      /name=["'](?:username|password|captcha)["']/i.test(hrdHtml)
-    ) {
+    if (isPortalLoggedOut(hrdHtml, hrdLocation)) {
       throw new Error("Authenticated portal session expired");
     }
 
@@ -953,14 +970,15 @@ export class DirectSrmScraper {
 
       jar.setFromHeader(res.headers.get("set-cookie"));
       const location = res.headers.get("location") || "";
-      if (location.includes("youLogin.jsp")) {
+      if (location.includes("youLogin.jsp") || location.includes("LoginServlet")) {
         return { valid: false, cookies: jar.getEntries() };
       }
 
       const html = await res.text().catch(() => "");
       const valid =
         !/loginManager\/youLogin\.jsp/i.test(html) &&
-        !/name=["'](?:password|captcha)["']/i.test(html);
+        !/name=["'](?:password|captcha)["']/i.test(html) &&
+        !isGoogleLoginPage(html);
 
       return { valid, cookies: jar.getEntries() };
     } catch {
@@ -972,12 +990,18 @@ export class DirectSrmScraper {
     const jar = new CookieJar();
     const loadTime = Date.now();
 
-    const loginRes = await fetchPortal(LOGIN_URL, {
+    // youLogin.jsp is now a Google-only page. LoginServlet still renders the
+    // legacy username/password/CAPTCHA form and is what the scraper posts to.
+    const loginRes = await fetchPortal(LOGIN_SERVLET_URL, {
       headers: { "User-Agent": USER_AGENT },
     }, "Portal login page");
 
     jar.setFromHeader(loginRes.headers.get("set-cookie"));
     const html = await loginRes.text();
+
+    if (isGoogleLoginPage(html) && !/data-src="/i.test(html)) {
+      throw new Error("Legacy portal login form unavailable: portal now redirects to Google sign-in");
+    }
 
     const nonce = html.match(/nonce:\s*'([^']+)'/)?.[1] || "";
     const domainFieldName = html.match(/domainFieldName\s*=\s*'([^']+)'/)?.[1] || "";
@@ -1004,13 +1028,17 @@ export class DirectSrmScraper {
         "X-Domain-Proof": domainProof,
         Accept: "image/png, image/jpeg, image/svg+xml, image/*",
         "User-Agent": USER_AGENT,
-        Referer: LOGIN_URL,
+        Referer: LOGIN_SERVLET_URL,
       },
     }, "Portal CAPTCHA image");
 
     if (!captchaRes.ok) {
       throw new Error(`Failed to fetch captcha: HTTP ${captchaRes.status}`);
     }
+
+    // The CAPTCHA endpoint rotates the WAF cookie; keep the new value so the
+    // login POST carries the same cookies the image was issued against.
+    jar.setFromHeader(captchaRes.headers.get("set-cookie"));
 
     const captchaBuffer = await captchaRes.arrayBuffer();
     const captchaImageBase64 = bytesToBase64(captchaBuffer);
@@ -1040,56 +1068,21 @@ export class DirectSrmScraper {
   ): Promise<StudentPortalData> {
     const jar = new CookieJar(session.cookies);
 
-    // The portal now rejects a login that arrives too soon after the page was
+    // The portal rejects a login that arrives too soon after the page was
     // served. Empirically the cutoff is 2 seconds on the page: 1.9 s fails,
-    // 2.1 s succeeds. Wait out the remainder so the telemetry and the
-    // obfuscated `cptoken` agree, the way a human filling the form would.
+    // 2.1 s succeeds, so wait out the remainder like a human would.
     const elapsed = Date.now() - session.loadTime;
     if (elapsed < MIN_LOGIN_PAGE_MS) {
       await new Promise((resolve) => setTimeout(resolve, MIN_LOGIN_PAGE_MS - elapsed));
     }
 
-    const now = Date.now();
-    const timeOnPageMs = now - session.loadTime;
-    const timeElapsed = Math.floor(timeOnPageMs / 1000);
-    const keystrokeCount = netId.length + pass.length + captcha.length;
-    const mouseClicks = 4;
-    const mouseMovements = 4;
-    const interactCount = keystrokeCount + mouseMovements * 6 + mouseClicks;
-
     const reversedHost = "sp.srmist.edu.in".split("").reverse().join("");
     const domainValue = btoa(reversedHost);
-    const trapPayload = `${timeElapsed}${session.randomDelimiter}${interactCount}`;
-    const captchaFieldValue = btoa(trapPayload);
 
-    const telemetry = {
-      startTime: session.loadTime,
-      currentDomain: "sp.srmist.edu.in",
-      timezoneOffset: -330,
-      screenWidth: 1366,
-      screenHeight: 768,
-      colorDepth: 24,
-      devicePixelRatio: 1,
-      platform: "Win32",
-      userAgent: USER_AGENT,
-      language: "en-IN",
-      hardwareConcurrency: 16,
-      deviceMemory: 16,
-      touchSupport: false,
-      webdriver: false,
-      mouseClicks,
-      mouseMovements,
-      keystrokeCount,
-      typingSpeedMs: Math.max(1_200, timeOnPageMs - 900),
-      canvasHash: "-2fdd14c5",
-      submitTime: now,
-      timeOnPageMs,
-    };
-    // The page's safeBase64Encode() base64-encodes the RAW JSON, not a
-    // percent-encoded string. Encoding the URI form made the payload
-    // unparseable server-side and tripped the bot check.
-    const telemetryPayload = bytesToBase64(new TextEncoder().encode(JSON.stringify(telemetry)));
-
+    // Only the fields the legacy login form actually submits are sent. The
+    // bot-detection telemetry payload, the captchaFieldName trap field and the
+    // malformed dname input are deliberately omitted: sending them made the
+    // portal answer 403 with an empty body.
     const formData = new URLSearchParams();
     formData.append("username", netId);
     formData.append("password", pass);
@@ -1098,11 +1091,8 @@ export class DirectSrmScraper {
     formData.append("fpNonce", session.fpNonce);
     formData.append("fpPayload", "");
     formData.append("fpToken", "");
-    formData.append("dname", session.dname);
     if (session.secureToken) formData.append("secureToken", session.secureToken);
     if (session.domainFieldName) formData.append(session.domainFieldName, domainValue);
-    if (session.captchaFieldName) formData.append(session.captchaFieldName, captchaFieldValue);
-    formData.append("telemetryPayload", telemetryPayload);
 
     const loginRes = await fetchPortal(LOGIN_SERVLET_URL, {
       method: "POST",
@@ -1110,7 +1100,7 @@ export class DirectSrmScraper {
         Cookie: jar.getHeader(),
         "Content-Type": "application/x-www-form-urlencoded",
         "User-Agent": USER_AGENT,
-        Referer: LOGIN_URL,
+        Referer: LOGIN_SERVLET_URL,
         Origin: PORTAL_ORIGIN,
       },
       body: formData.toString(),
@@ -1118,9 +1108,20 @@ export class DirectSrmScraper {
     }, "Portal login submission");
 
     jar.setFromHeader(loginRes.headers.get("set-cookie"));
-    const loc = loginRes.headers.get("location");
+    const loc = loginRes.headers.get("location") || "";
 
-    if (!loc || loc.includes("youLogin.jsp")) {
+    // A successful legacy login redirects to the logged-in area. Anything else
+    // — 403 from the WAF, 200 with the form re-rendered, or a redirect to
+    // youLogin.jsp — is a rejected login.
+    if (loginRes.status === 403) {
+      throw new PortalAuthError(
+        "The portal blocked the login request (HTTP 403). Please try again.",
+        "LOGIN_BLOCKED",
+        true
+      );
+    }
+
+    if (loginRes.status >= 400 || !loc || loc.includes("youLogin.jsp")) {
       const responseHtml = await loginRes.text().catch(() => "");
       const errorText = extractPortalLoginError(responseHtml);
       throw new PortalAuthError(errorText, classifyLoginError(errorText), true);
