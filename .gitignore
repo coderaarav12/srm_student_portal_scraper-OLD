@@ -18,6 +18,21 @@ yarn-error.log*
 !.env.example
 *.local.json
 credentials.local.json
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+
+# Portal records, session state, and local release copies
+.sessions.json*
+student_data_*.json
+current_captcha.png
+cookies.json
+storageState.json
+*.har
+*.log
+playwright-report/
+test-results/
+/release/
 
 # OS and Editor
 .DS_Store

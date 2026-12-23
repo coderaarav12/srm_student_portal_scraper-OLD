@@ -32,7 +32,7 @@ async function main() {
     if (args[i] === "--captcha" && args[i + 1]) manualCaptcha = args[++i];
   }
 
-  if (!netId) netId = await prompt("Enter NetID (e.g. ag0892): ");
+  if (!netId) netId = await prompt("Enter NetID: ");
   if (!pass) pass = await prompt("Enter Password: ");
 
   console.log("\n[1/3] Establishing secure portal session and fetching CAPTCHA...");

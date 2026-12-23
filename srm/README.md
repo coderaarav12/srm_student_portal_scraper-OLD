@@ -1,159 +1,137 @@
-# SRM Portal Scraper (local API)
+# Local server and API reference
 
-Browser-assisted login + direct-HTTP scraper for the SRMIST Student Portal.
+[Project overview](../README.md) · [Cloudflare Worker](cloudflare/README.md) · [Security and privacy](../SECURITY.md)
 
-The portal now blocks plain HTTP logins (WAF cookie, `secureToken`, interaction
-telemetry), so login runs in a real Chromium session. After login, the portal
-cookies are stored server-side and every report is fetched over plain HTTP.
+The local server uses Playwright for sign-in, then requests the reports over HTTPS with the portal cookies. The Cloudflare Worker has a separate HTTP login implementation. Both expose the `/api` routes below, with one exception for session status.
 
-The local API can solve CAPTCHA images through the OCR service and retry fresh
-images after an invalid CAPTCHA. The authenticated session is persisted to
-`.sessions.json` and kept warm by a periodic keep-alive request.
+## Start the local server
 
-See the [root README](../README.md) for the full documentation.
+From the repository root, run the following commands with Node.js 22 or 24.
 
-## Local setup
-
-```bash
-npm install
-npx tsx src/fresh-attendance.ts
-```
-
-In another terminal, start local OCR (`cd ocr-service`, `npm install`,
-`npm run fetch:model`, `npm start`). The API calls `http://127.0.0.1:8790` by
-default. Configure `OCR_URL`, `OCR_API_KEY`, and `OCR_MAX_ATTEMPTS` as needed.
-
-Runs on `http://127.0.0.1:8787`.
-
-Requires Chrome or Edge. If neither is installed:
-
-```bash
+```sh
+cd srm
+npm ci
 npx playwright install chromium
+npm run dev
 ```
 
-## API flow
+Skip the browser installation if Chrome or Edge is already installed. The server tries the configured browser channel, Chrome, Edge, and then Playwright Chromium.
 
-### 1. CAPTCHA
+Open [the health endpoint](http://127.0.0.1:8787/health) to check that the process is running. The local server reports `loginMode` as `browser`. It does not restrict its listening address to loopback, so use a trusted network and keep the port private.
 
-```http
-GET /api/captcha
-```
+## Routes
+
+Use the same HTTP client and cookie jar throughout a session. Send JSON request bodies with `Content-Type: application/json`.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| GET | `/health` | Service name, version, and login mode |
+| GET | `/api/captcha` | Pending session and CAPTCHA image |
+| POST | `/api/login` | Authenticated session and all available reports |
+| GET | `/api/session` | **Local only.** Checks whether the server has a session record |
+| GET | `/api/attendance` | `attendance` and `attendanceOutput` |
+| GET | `/api/marks` | `marks` and `marksOutput` |
+| GET | `/api/internal-marks` | `internalMarks`, `internalMarksOutput`, and `unifiedSubjects` |
+| GET | `/api/exam-timetable` | `examTimetable` and `examTimetableOutput` |
+| POST | `/api/logout` | Removes server-side state for the session and clears its cookie |
+
+The local server also accepts the same paths without `/api`. Use the paths in the table for clients that support both servers.
+
+## Authentication and data access
+
+### 1. Request a CAPTCHA
+
+Call `GET /api/captcha`. Keep the `srm_session_id` cookie and display `captchaDataUrl` as an image. The response also includes the raw Base64 image in `captchaImage`. This example abbreviates the image data.
 
 ```json
 {
   "success": true,
-  "sessionId": "uuid",
+  "sessionId": "<session-id>",
   "loginMode": "browser",
   "expiresInSeconds": 300,
-  "captchaImage": "base64...",
-  "captchaDataUrl": "data:image/png;base64,..."
+  "captchaImage": "<base64-image>",
+  "captchaDataUrl": "data:image/png;base64,<base64-image>"
 }
 ```
 
-Takes ~5–10 s because a browser is launched. The page stays open for 5 minutes.
+The local server opens a browser page and closes idle pages after five minutes by default. The [Worker](cloudflare/README.md) stores a pending HTTP session instead.
 
-### 2. Login
+### 2. Submit the login
 
-```http
-POST /api/login
-Content-Type: application/json
-```
+Send a JSON body to `POST /api/login`. With the session cookie present, the `sessionId` field is optional.
 
 ```json
 {
-  "netId": "ag0892",
-  "password": "portal-password",
-  "captcha": "Qv6Gec",
-  "sessionId": "uuid"
+  "netId": "<your-netid>",
+  "password": "<your-password>",
+  "captcha": "<characters-from-the-image>"
 }
 ```
 
-Takes ~15–25 s. On success the server stores the portal cookies and returns the
-scraped data.
+The two servers handle the image differently.
 
-On failure a fresh CAPTCHA is returned with `errorCode: "LOGIN_FAILED"`.
-The portal returns the same generic message for a wrong password and a wrong
-CAPTCHA, so the API does not try to distinguish them.
+- **Local server** refreshes the image when login starts and tries OCR. A typed answer is a fallback and can refer to the earlier image.
+- **Worker** uses the stored image. With `OCR_URL` empty, it submits the answer you supplied. When OCR is configured, its result takes priority.
 
-### 3. Reuse the session
+On success, the response includes `success`, `sessionId`, and the report fields listed above. On failure, check `errorCode` and `requiresCaptcha`. If the response contains a replacement image, discard the previous one.
 
-```http
-GET /api/attendance?sessionId=uuid
-GET /api/marks?sessionId=uuid
-GET /api/internal-marks?sessionId=uuid
-GET /api/session?sessionId=uuid
-```
+### 3. Read reports
 
-```json
-{ "success": true, "cached": false, "refreshed": true }
-```
+Each report request attempts a fresh read from the portal. The structured fields are intended for applications. Fields ending in `Output` contain formatted text. The [TypeScript definitions](cloudflare/src/scraper.ts) describe each row.
 
-### 4. Logout
-
-```http
-POST /api/logout
-{ "sessionId": "uuid" }
-```
-
-Deletes the stored cookies, cached data and any open browser page.
-
-## Expired session
+This abbreviated response shows the structure of `GET /api/attendance` with fictional values.
 
 ```json
 {
-  "success": false,
-  "error": "Portal session expired. Please log in again.",
-  "errorCode": "SESSION_EXPIRED",
-  "sessionExpired": true,
-  "staleDataAvailable": true
+  "success": true,
+  "attendance": [
+    {
+      "code": "DEMO101",
+      "name": "Example Course",
+      "attended": 18,
+      "total": 20,
+      "percentage": 90
+    }
+  ],
+  "cached": false,
+  "refreshed": true
 }
 ```
 
-Client behavior:
+Prefer cookies over placing a session ID in a URL. For a browser client, use `credentials: "include"` on every request, including the first CAPTCHA request. Keep the local frontend and API on the same hostname, such as `localhost` on two different ports.
 
-1. Clear the cached `sessionId`.
-2. Call `/api/captcha`.
-3. Show the new CAPTCHA and submit `/api/login`.
+### 4. End the session
 
-Any data in the response is last-known data for display only.
+Send `POST /api/logout` with the cookie and an empty JSON object `{}`. The server removes its saved session and report cache. The local server also closes any pending login page. Clear any client-side copies of the reports.
 
-## Error codes
+## Errors and expired sessions
 
-| Code | Meaning |
-|---|---|
-| `CAPTCHA_REQUIRED` | Missing CAPTCHA answer |
-| `LOGIN_FAILED` | Portal rejected the attempt (password or CAPTCHA) |
-| `SESSION_EXPIRED` | Stored portal cookies are invalid |
-| `SESSION_NOT_FOUND` | No open login page or no matching session |
-| `UNKNOWN_ERROR` | Unexpected server error |
+| Response | Meaning | Client action |
+| --- | --- | --- |
+| 400 with a validation error | Required fields are missing or invalid. | Check the request body. |
+| 400 with `CAPTCHA_REQUIRED` | The Worker needs an answer. | Display the returned image or request a new one. |
+| 400 with `LOGIN_FAILED` or `INVALID_CREDENTIALS` | The portal rejected the login. A message may refer to either the credentials or the CAPTCHA. | Check the inputs and the current image. |
+| 400 or 401 with `SESSION_NOT_FOUND` | A pending login page or saved session is missing. | Start a new session. |
+| 401 with `SESSION_EXPIRED` | The server could not refresh the stored session. | Treat any returned data as stale and sign in again. |
+| 500 or 502 during CAPTCHA retrieval | Browser startup or the upstream request failed. | Check browser availability and portal access. |
 
-## Configuration
+A keep-alive request runs every ten minutes by default. Portal sessions can still expire. A successful local `/api/session` check only confirms that a record exists.
+
+## Local configuration
+
+Set these variables in the process environment before starting the server.
 
 | Variable | Default | Purpose |
-|---|---|---|
+| --- | --- | --- |
 | `PORT` | `8787` | HTTP port |
-| `FRONTEND_ORIGIN` | `http://localhost:3000` | CORS origin |
-| `KEEPALIVE_MS` | `600000` | Keep-alive interval |
-| `SESSION_STORE` | `./.sessions.json` | Cookie store path |
-| `LOGIN_IDLE_MS` | `300000` | Close unused login pages |
-| `OCR_URL` | `http://127.0.0.1:8790` | OCR service base URL |
-| `OCR_API_KEY` | empty | Optional OCR service bearer token |
-| `OCR_MAX_ATTEMPTS` | `5` | Login attempts (local API caps at 10) |
+| `FRONTEND_ORIGIN` | `http://localhost:3000` | Browser origin allowed by the local API |
+| `SESSION_STORE` | `./.sessions.json` | Cookie store relative to the working directory |
+| `KEEPALIVE_MS` | `600000` | Interval between session checks |
+| `LOGIN_IDLE_MS` | `300000` | Idle time before a pending login page is closed |
+| `PLAYWRIGHT_CHANNEL` | Unset | Browser channel to try first |
+| `BROWSER_HEADLESS` | `true` | Set to `false` to show the browser window |
+| `OCR_URL` | `http://127.0.0.1:8790` | Local OCR service address, also used when the variable is empty |
+| `OCR_API_KEY` | Unset | Optional service credential |
+| `OCR_MAX_ATTEMPTS` | `5` | Local attempt limit, capped at 10 |
 
-## Commands
-
-```bash
-npm run dev          # start the local API
-npx tsc --noEmit     # typecheck
-```
-
-Cloudflare Worker (same routes, browser login via Browser Rendering):
-
-```bash
-cd cloudflare
-npm install
-npm run typecheck
-npm run dev      # needs the BROWSER binding in wrangler.jsonc
-```
-
-Never commit `.sessions.json`, `output/`, or any file containing personal portal data.
+The cookie store is plain JSON. Use a private, writable directory outside any shared or synced folder. Report data stays in process memory on the local server.
